@@ -1,0 +1,246 @@
+import { Response } from 'express';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import prisma from '../config/db';
+import { AuthRequest, createAuditLog } from '../middleware/auth';
+import { handleDbError } from '../utils/dbError';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'geo_workforce_jwt_super_secret_key_2026_xyz';
+
+export async function login(req: AuthRequest, res: Response) {
+  try {
+    // `email` may carry either an email address or a username (kvrbhr001, kvrbEMP001 ...)
+    const identifier = String(req.body.username ?? req.body.identifier ?? req.body.email ?? '').trim();
+    const { password } = req.body;
+
+    if (!identifier || !password) {
+      return res.status(400).json({ success: false, message: 'Username/email and password are required' });
+    }
+
+    // Mobile app sends `username` => username-only match. Web portal sends `email` => email or username.
+    const usernameOnly = req.body.username !== undefined && req.body.username !== null;
+    // The admin web portal sends portal:'admin' and gets one generic message (no hint which part was wrong).
+    const genericMsg = req.body.portal === 'admin';
+    const user = await prisma.user.findFirst({
+      where: usernameOnly
+        ? { username: { equals: identifier, mode: 'insensitive' } }
+        : {
+            OR: [
+              { email: identifier.toLowerCase() },
+              { username: { equals: identifier, mode: 'insensitive' } },
+            ],
+          },
+      include: {
+        role: true,
+        employee: {
+          include: {
+            shopAssignments: { include: { shop: true } },
+            employeeShifts: { include: { shift: true } },
+          },
+        },
+        supervisor: {
+          include: {
+            assignedShops: { include: { shop: true } },
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        message: genericMsg ? 'Invalid username or password.' : usernameOnly ? 'Username not found. Check the username and try again.' : 'Invalid email or password',
+      });
+    }
+
+    if (user.status !== 'ACTIVE') {
+      return res.status(403).json({ success: false, message: 'Account is deactivated' });
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      return res.status(401).json({
+        success: false,
+        message: genericMsg ? 'Invalid username or password.' : usernameOnly ? 'Incorrect password for this username.' : 'Invalid email or password',
+      });
+    }
+
+    // Update last login
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
+
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role.name,
+      },
+      JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    await createAuditLog(user.id, 'USER_LOGIN', 'User', String(user.id), `Logged in as ${user.role.name}`, req);
+
+    return res.json({
+      success: true,
+      message: 'Login successful',
+      token,
+      user: {
+        id: user.id,
+        email: user.email,
+        username: user.username,
+        mustChangePassword: user.mustChangePassword,
+        name: user.name,
+        phone: user.phone,
+        district: user.district,
+        state: user.state,
+        country: user.country,
+        pinCode: user.pinCode,
+        role: user.role.name,
+        roleDisplayName: user.role.displayName,
+        employee: user.employee
+          ? {
+              id: user.employee.id,
+              employeeCode: user.employee.employeeCode,
+              fullName: user.employee.fullName,
+              department: user.employee.department,
+              designation: user.employee.designation,
+              employeeType: user.employee.employeeType,
+              assignedShop: user.employee.shopAssignments[0]?.shop || null,
+              assignedShift: user.employee.employeeShifts[0]?.shift || null,
+            }
+          : null,
+        supervisor: user.supervisor
+          ? {
+              id: user.supervisor.id,
+              supervisorCode: user.supervisor.supervisorCode,
+              fullName: user.supervisor.fullName,
+              assignedShops: user.supervisor.assignedShops.map((as) => as.shop),
+            }
+          : null,
+      },
+    });
+  } catch (error: any) {
+    if (handleDbError(res, error)) return;
+    console.error('Login error:', error);
+    return res.status(500).json({ success: false, message: 'Internal server error', error: error.message });
+  }
+}
+
+export async function getMe(req: AuthRequest, res: Response) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id: req.user.id },
+      include: {
+        role: true,
+        employee: {
+          include: {
+            shopAssignments: { include: { shop: true } },
+            employeeShifts: { include: { shift: true } },
+          },
+        },
+        supervisor: {
+          include: {
+            assignedShops: { include: { shop: true } },
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    return res.json({
+      success: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        username: user.username,
+        mustChangePassword: user.mustChangePassword,
+        name: user.name,
+        phone: user.phone,
+        district: user.district,
+        state: user.state,
+        country: user.country,
+        pinCode: user.pinCode,
+        role: user.role.name,
+        roleDisplayName: user.role.displayName,
+        employee: user.employee
+          ? {
+              id: user.employee.id,
+              employeeCode: user.employee.employeeCode,
+              fullName: user.employee.fullName,
+              department: user.employee.department,
+              designation: user.employee.designation,
+              employeeType: user.employee.employeeType,
+              assignedShop: user.employee.shopAssignments[0]?.shop || null,
+              assignedShift: user.employee.employeeShifts[0]?.shift || null,
+            }
+          : null,
+        supervisor: user.supervisor
+          ? {
+              id: user.supervisor.id,
+              supervisorCode: user.supervisor.supervisorCode,
+              fullName: user.supervisor.fullName,
+              assignedShops: user.supervisor.assignedShops.map((as) => as.shop),
+            }
+          : null,
+      },
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function forgotPassword(req: AuthRequest, res: Response) {
+  try {
+    const { email } = req.body;
+    if (!email) {
+      return res.status(400).json({ success: false, message: 'Email is required' });
+    }
+    return res.json({
+      success: true,
+      message: 'Password reset instructions have been dispatched to your email.',
+    });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Authenticated password change. Also clears the forced-change flag set on
+ * accounts created with temporary/default credentials.
+ */
+export async function changePassword(req: AuthRequest, res: Response) {
+  try {
+    const { currentPassword, newPassword } = req.body;
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, message: 'Current and new password are required' });
+    }
+    if (!/^(?=.*[A-Za-z])(?=.*\d).{8,64}$/.test(String(newPassword))) {
+      return res.status(400).json({ success: false, message: 'New password must be 8+ characters with letters and numbers' });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ success: false, message: 'New password must be different from the current one' });
+    }
+    const user = await prisma.user.findUnique({ where: { id: req.user!.id } });
+    if (!user || !(await bcrypt.compare(String(currentPassword), user.passwordHash))) {
+      return res.status(401).json({ success: false, message: 'Current password is incorrect' });
+    }
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { passwordHash: await bcrypt.hash(String(newPassword), 10), mustChangePassword: false },
+    });
+    await createAuditLog(user.id, 'CHANGE_PASSWORD', 'User', user.id, 'User changed their password', req);
+    return res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}

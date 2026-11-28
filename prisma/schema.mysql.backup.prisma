@@ -1,0 +1,443 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model Role {
+  id          Int              @id @default(autoincrement())
+  name        String           @unique // SUPER_ADMIN, HR, SUPERVISOR, EMPLOYEE, MARKETING_EXECUTIVE
+  displayName String
+  description String?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  users       User[]
+  permissions RolePermission[]
+}
+
+model Permission {
+  id          Int              @id @default(autoincrement())
+  code        String           @unique
+  name        String
+  module      String
+  description String?
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  id           Int        @id @default(autoincrement())
+  roleId       Int
+  permissionId Int
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@unique([roleId, permissionId])
+}
+
+model User {
+  id           Int       @id @default(autoincrement())
+  email        String    @unique
+  passwordHash String
+  name         String
+  phone        String?
+  roleId       Int
+  role         Role      @relation(fields: [roleId], references: [id])
+  status       String    @default("ACTIVE") // ACTIVE, INACTIVE, SUSPENDED
+  avatarUrl    String?
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  employee      Employee?
+  supervisor    Supervisor?
+  auditLogs     AuditLog[]
+  notifications Notification[]
+}
+
+model Vendor {
+  id            Int      @id @default(autoincrement())
+  vendorCode    String   @unique
+  name          String
+  contactPerson String?
+  phone         String?
+  email         String?
+  address       String?
+  status        String   @default("ACTIVE")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  shops Shop[]
+}
+
+model Shop {
+  id             Int      @id @default(autoincrement())
+  shopCode       String   @unique
+  name           String
+  vendorId       Int?
+  vendor         Vendor?  @relation(fields: [vendorId], references: [id], onDelete: SetNull)
+  address        String
+  phone          String?
+  latitude       Float
+  longitude      Float
+  geofenceRadius Float    @default(100.0) // in meters
+  openingTime    String   @default("06:00")
+  closingTime    String   @default("22:00")
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  employeeShopAssignments EmployeeShopAssignment[]
+  supervisorShops         SupervisorShop[]
+  attendances             Attendance[]
+  attendanceLocations     AttendanceLocation[]
+  weeklySchedules         WeeklySchedule[]
+  temporaryAssignments    TemporaryAssignment[]
+  marketingVisits         MarketingVisit[]
+}
+
+model Employee {
+  id               Int         @id @default(autoincrement())
+  employeeCode     String      @unique
+  userId           Int?        @unique
+  user             User?       @relation(fields: [userId], references: [id], onDelete: SetNull)
+  fullName         String
+  email            String
+  phone            String
+  address          String?
+  department       String      @default("Operations")
+  designation      String      @default("Staff")
+  employeeType     String      @default("PERMANENT") // PERMANENT, TEMPORARY, MARKETING_EXECUTIVE
+  joiningDate      DateTime    @default(now())
+  employmentStatus String      @default("ACTIVE") // ACTIVE, ON_LEAVE, TERMINATED
+  profilePhoto     String?
+  currentShopId    Int?
+  supervisorId     Int?
+  supervisor       Supervisor? @relation(fields: [supervisorId], references: [id], onDelete: SetNull)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  shopAssignments  EmployeeShopAssignment[]
+  employeeShifts   EmployeeShift[]
+  weeklySchedules  WeeklySchedule[]
+  attendances      Attendance[]
+  leaveRequests    LeaveRequest[]
+  leaveBalances    LeaveBalance[]
+  tempReplacements TemporaryAssignment[]    @relation("AssignedTemp")
+  tempReplacedFor  TemporaryAssignment[]    @relation("OriginalEmployee")
+  marketingVisits  MarketingVisit[]
+}
+
+model Supervisor {
+  id             Int      @id @default(autoincrement())
+  supervisorCode String   @unique
+  userId         Int      @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName       String
+  phone          String
+  department     String?
+  status         String   @default("ACTIVE")
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  assignedShops   SupervisorShop[]
+  employees       Employee[]
+  approvedLeaves  LeaveRequest[]
+  weeklySchedules WeeklySchedule[]
+}
+
+model SupervisorShop {
+  id           Int        @id @default(autoincrement())
+  supervisorId Int
+  shopId       Int
+  supervisor   Supervisor @relation(fields: [supervisorId], references: [id], onDelete: Cascade)
+  shop         Shop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  assignedAt   DateTime   @default(now())
+
+  @@unique([supervisorId, shopId])
+}
+
+model EmployeeShopAssignment {
+  id         Int       @id @default(autoincrement())
+  employeeId Int
+  shopId     Int
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shop       Shop      @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  isPrimary  Boolean   @default(true)
+  startDate  DateTime  @default(now())
+  endDate    DateTime?
+  status     String    @default("ACTIVE")
+
+  @@unique([employeeId, shopId])
+}
+
+model Shift {
+  id                  Int      @id @default(autoincrement())
+  shiftCode           String   @unique
+  name                String // Morning, Second, Night
+  startTime           String // "06:00"
+  endTime             String // "14:00"
+  isOvernight         Boolean  @default(false)
+  gracePeriodMinutes  Int      @default(15)
+  description         String?
+  status              String   @default("ACTIVE")
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  employeeShifts       EmployeeShift[]
+  weeklySchedules      WeeklySchedule[]
+  attendances          Attendance[]
+  temporaryAssignments TemporaryAssignment[]
+}
+
+model EmployeeShift {
+  id            Int       @id @default(autoincrement())
+  employeeId    Int
+  shiftId       Int
+  employee      Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shift         Shift     @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  effectiveFrom DateTime  @default(now())
+  effectiveTo   DateTime?
+  status        String    @default("ACTIVE")
+
+  @@unique([employeeId, shiftId])
+}
+
+model WeeklySchedule {
+  id           Int         @id @default(autoincrement())
+  employeeId   Int
+  shopId       Int
+  shiftId      Int
+  supervisorId Int?
+  date         DateTime    @db.Date
+  dayOfWeek    Int // 0-6 (0=Sun)
+  position     String      @default("General") // Grocery, Electronics, Billing, Housekeeping
+  status       String      @default("SCHEDULED") // SCHEDULED, COMPLETED, CANCELLED, REPLACED
+  notes        String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shop       Shop        @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shift      Shift       @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  supervisor Supervisor? @relation(fields: [supervisorId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, date])
+  @@index([shopId, date])
+}
+
+model Attendance {
+  id                  Int       @id @default(autoincrement())
+  employeeId          Int
+  shopId              Int
+  shiftId             Int
+  date                DateTime  @db.Date
+  checkInTime         DateTime?
+  checkOutTime        DateTime?
+  checkInLat          Float?
+  checkInLng          Float?
+  checkInAccuracy     Float?
+  checkInDistance     Float? // Distance in meters from shop
+  checkOutLat         Float?
+  checkOutLng         Float?
+  checkOutAccuracy    Float?
+  checkOutDistance    Float?
+  status              String    @default("PENDING") // PRESENT, ABSENT, LATE, HALF_DAY, ON_LEAVE, INVALID_LOCATION, PENDING
+  workDurationMinutes Int?      @default(0)
+  isLateArrival       Boolean   @default(false)
+  isEarlyDeparture    Boolean   @default(false)
+  remarks             String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  employee  Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shop      Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shift     Shift                @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  locations AttendanceLocation[]
+
+  @@unique([employeeId, date, shiftId])
+  @@index([date, status])
+}
+
+model AttendanceLocation {
+  id               Int      @id @default(autoincrement())
+  attendanceId     Int?
+  shopId           Int?
+  employeeId       Int
+  latitude         Float
+  longitude        Float
+  accuracy         Float?
+  distanceMeters   Float
+  isWithinGeofence Boolean
+  eventType        String // CHECK_IN_ATTEMPT, CHECK_OUT_ATTEMPT, VIOLATION_LOG
+  status           String // ACCEPTED, REJECTED
+  errorMessage     String?
+  timestamp        DateTime @default(now())
+
+  attendance Attendance? @relation(fields: [attendanceId], references: [id], onDelete: SetNull)
+  shop       Shop?       @relation(fields: [shopId], references: [id], onDelete: SetNull)
+}
+
+model LeaveType {
+  id          Int      @id @default(autoincrement())
+  code        String   @unique
+  name        String // Sick Leave, Casual Leave, Annual Leave, Emergency
+  daysPerYear Int      @default(12)
+  paid        Boolean  @default(true)
+  description String?
+  createdAt   DateTime @default(now())
+
+  requests LeaveRequest[]
+  balances LeaveBalance[]
+}
+
+model LeaveRequest {
+  id            Int         @id @default(autoincrement())
+  employeeId    Int
+  leaveTypeId   Int
+  startDate     DateTime    @db.Date
+  endDate       DateTime    @db.Date
+  totalDays     Int
+  reason        String
+  status        String      @default("PENDING") // PENDING, APPROVED, REJECTED, CANCELLED
+  approvedById  Int? // Supervisor user id
+  supervisor    Supervisor? @relation(fields: [approvedById], references: [id], onDelete: SetNull)
+  reviewRemarks String?
+  reviewedAt    DateTime?
+  appliedAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  employee            Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveType           LeaveType            @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+  temporaryAssignment TemporaryAssignment?
+}
+
+model LeaveBalance {
+  id            Int      @id @default(autoincrement())
+  employeeId    Int
+  leaveTypeId   Int
+  year          Int
+  totalAllowed  Int      @default(12)
+  usedDays      Int      @default(0)
+  pendingDays   Int      @default(0)
+  remainingDays Int      @default(12)
+  updatedAt     DateTime @updatedAt
+
+  employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveType LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, leaveTypeId, year])
+}
+
+model TemporaryAssignment {
+  id                 Int      @id @default(autoincrement())
+  leaveRequestId     Int?     @unique
+  originalEmployeeId Int
+  assignedEmployeeId Int
+  shopId             Int
+  shiftId            Int
+  startDate          DateTime @db.Date
+  endDate            DateTime @db.Date
+  status             String   @default("ACTIVE") // ACTIVE, COMPLETED, CANCELLED
+  reason             String?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  leaveRequest     LeaveRequest? @relation(fields: [leaveRequestId], references: [id], onDelete: SetNull)
+  originalEmployee Employee      @relation("OriginalEmployee", fields: [originalEmployeeId], references: [id], onDelete: Cascade)
+  assignedEmployee Employee      @relation("AssignedTemp", fields: [assignedEmployeeId], references: [id], onDelete: Cascade)
+  shop             Shop          @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shift            Shift         @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+}
+
+model MarketingVisit {
+  id                 Int       @id @default(autoincrement())
+  employeeId         Int
+  shopId             Int
+  scheduledDate      DateTime  @db.Date
+  scheduledStartTime String // e.g. "10:00"
+  scheduledEndTime   String // e.g. "11:00"
+  checkInTime        DateTime?
+  checkOutTime       DateTime?
+  checkInLat         Float?
+  checkInLng         Float?
+  checkOutLat        Float?
+  checkOutLng        Float?
+  status             String    @default("SCHEDULED") // SCHEDULED, IN_PROGRESS, COMPLETED, DELAYED, CANCELLED
+  isDelayed          Boolean   @default(false)
+  delayMinutes       Int?      @default(0)
+  visitOrder         Int       @default(1)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  employee      Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shop          Shop           @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  remarks       VisitRemark[]
+  travelRecords TravelRecord[]
+}
+
+model VisitRemark {
+  id              Int      @id @default(autoincrement())
+  visitId         Int
+  remarks         String
+  stockIssues     String?
+  competitorNotes String?
+  photoUrl        String?
+  createdAt       DateTime @default(now())
+
+  visit MarketingVisit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+}
+
+model TravelRecord {
+  id               Int       @id @default(autoincrement())
+  visitId          Int
+  fromShopName     String?
+  toShopName       String
+  departureTime    DateTime?
+  arrivalTime      DateTime?
+  estimatedMinutes Int       @default(30)
+  actualMinutes    Int?
+  bufferMinutes    Int       @default(15)
+  isLateArrival    Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+
+  visit MarketingVisit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+}
+
+model Notification {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  title     String
+  message   String
+  type      String // CHECKIN, GEOFENCE_VIOLATION, LEAVE_APPLIED, LEAVE_APPROVED, SHIFT_CHANGED, VISIT_DELAY
+  isRead    Boolean  @default(false)
+  dataJson  String?  @db.Text
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  userId    Int?
+  action    String // CREATE_EMPLOYEE, BULK_SHIFT_CHANGE, LEAVE_APPROVAL, etc.
+  entity    String // Employee, Shift, Leave, Attendance, Shop
+  entityId  String?
+  details   String?  @db.Text
+  ipAddress String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+}
+
+model SystemSetting {
+  id          Int      @id @default(autoincrement())
+  key         String   @unique
+  value       String   @db.Text
+  category    String   @default("GENERAL") // GENERAL, GPS, SHIFTS, NOTIFICATIONS
+  description String?
+  updatedAt   DateTime @updatedAt
+}

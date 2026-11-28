@@ -1,0 +1,109 @@
+import express, { Request, Response, NextFunction } from 'express';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import prisma from './config/db';
+import { ensureInitialAdmin } from './utils/initialAdmin';
+import { getLanAddresses, getUsbStatus, startConnectivityWatcher } from './utils/connectivity';
+import authRoutes from './routes/authRoutes';
+import dashboardRoutes from './routes/dashboardRoutes';
+import employeeRoutes from './routes/employeeRoutes';
+import shopRoutes from './routes/shopRoutes';
+import vendorRoutes from './routes/vendorRoutes';
+import shiftRoutes from './routes/shiftRoutes';
+import scheduleRoutes from './routes/scheduleRoutes';
+import attendanceRoutes from './routes/attendanceRoutes';
+import leaveRoutes from './routes/leaveRoutes';
+import marketingRoutes from './routes/marketingRoutes';
+import notificationRoutes from './routes/notificationRoutes';
+import reportRoutes from './routes/reportRoutes';
+import auditLogRoutes from './routes/auditLogRoutes';
+import settingsRoutes from './routes/settingsRoutes';
+import roleManagementRoutes from './routes/roleManagementRoutes';
+import supervisorRoutes from './routes/supervisorRoutes';
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// CORS configuration for React web and Flutter client
+app.use(
+  cors({
+    origin: '*',
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+  })
+);
+
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Health Check (also reports whether the database is reachable)
+app.get('/api/health', async (req: Request, res: Response) => {
+  let database: 'connected' | 'unreachable' = 'unreachable';
+  try {
+    await Promise.race([
+      prisma.role.count(),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('db timeout')), 6000)),
+    ]);
+    database = 'connected';
+  } catch {
+    database = 'unreachable';
+  }
+  res.json({
+    status: 'ONLINE',
+    database,
+    system: 'Geo-Location Based Workforce Management API',
+    timestamp: new Date().toISOString(),
+    version: '1.0.0',
+    // Lets the mobile app learn the PC's current LAN addresses (so Wi-Fi works later without any hardcoded IP).
+    connections: {
+      port: Number(PORT),
+      lan: getLanAddresses(PORT).filter((a) => a.kind !== 'virtual').map((a) => a.url),
+      usb: getUsbStatus().connected,
+    },
+  });
+});
+
+// Mount Routes
+app.use('/api/auth', authRoutes);
+app.use('/api/dashboard', dashboardRoutes);
+app.use('/api/employees', employeeRoutes);
+app.use('/api/shops', shopRoutes);
+app.use('/api/vendors', vendorRoutes);
+app.use('/api/shifts', shiftRoutes);
+app.use('/api/schedules', scheduleRoutes);
+app.use('/api/attendance', attendanceRoutes);
+app.use('/api/leaves', leaveRoutes);
+app.use('/api/marketing', marketingRoutes);
+app.use('/api/notifications', notificationRoutes);
+app.use('/api/reports', reportRoutes);
+app.use('/api/audit-logs', auditLogRoutes);
+app.use('/api/settings', settingsRoutes);
+app.use('/api/role-management', roleManagementRoutes);
+app.use('/api/supervisors', supervisorRoutes);
+
+// Centralized Error Handling Middleware
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  console.error('Unhandled API Error:', err);
+  res.status(err.status || 500).json({
+    success: false,
+    message: err.message || 'Internal Server Error',
+    error: process.env.NODE_ENV === 'development' ? err : undefined,
+  });
+});
+
+// Vercel runs this file as a serverless function (no listen); locally / on a normal host it starts a server.
+if (process.env.VERCEL) {
+  ensureInitialAdmin().catch((e) => console.error('Initial admin setup failed:', String(e?.message || e).split('\n').pop()));
+}
+
+// Start Server
+if (!process.env.VERCEL) app.listen(Number(PORT), '0.0.0.0', () => {
+  // Shows every way to reach this backend (localhost, USB/ADB reverse, Wi-Fi LAN) and keeps USB forwarding alive.
+  startConnectivityWatcher(PORT).catch((e) => console.error('Connectivity check failed:', e?.message || e));
+  // Create the initial admin (from ADMIN_USERNAME / ADMIN_INITIAL_PASSWORD) if it does not exist yet.
+  ensureInitialAdmin().catch((e) => console.error('Initial admin setup failed:', String(e?.message || e).split('\n').pop()));
+});
+
+export default app;
