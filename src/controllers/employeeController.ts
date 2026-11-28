@@ -68,9 +68,22 @@ export async function getEmployees(req: AuthRequest, res: Response) {
         supervisor: true,
         hrUser: { select: { id: true, name: true, username: true } },
         leaveBalances: { include: { leaveType: true } },
+        leaveRequests: {
+          where: { status: { in: ['PENDING', 'APPROVED'] } },
+          include: { leaveType: true },
+          orderBy: { startDate: 'desc' },
+          take: 2,
+        },
         tempReplacements: {
           include: {
             originalEmployee: true,
+            shop: true,
+            shift: true,
+          },
+        },
+        tempReplacedFor: {
+          include: {
+            assignedEmployee: true,
             shop: true,
             shift: true,
           },

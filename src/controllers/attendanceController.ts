@@ -50,33 +50,91 @@ export async function getAttendance(req: AuthRequest, res: Response) {
 export async function checkIn(req: AuthRequest, res: Response) {
   try {
     let { employeeId, shopId, shiftId, latitude, longitude, accuracy } = req.body;
+    const isHr = req.user?.role === 'HR';
 
     // Default to authenticated employee if not supplied
     if (!employeeId && req.user?.employeeId) {
       employeeId = req.user.employeeId;
     }
 
-    if (!employeeId || latitude === undefined || longitude === undefined) {
+    if (!employeeId && isHr && req.user?.id) {
+      const hrEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
+      if (hrEmp) {
+        employeeId = hrEmp.id;
+      }
+    }
+
+    if (!employeeId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Employee ID is required for check-in',
+      });
+    }
+
+    if (!isHr && (latitude === undefined || longitude === undefined)) {
       return res.status(400).json({
         success: false,
         message: 'Employee ID, latitude, and longitude are required for GPS check-in',
       });
     }
 
-    const employee = await prisma.employee.findUnique({
-      where: { id: String(employeeId) },
-      include: {
-        shopAssignments: { include: { shop: true } },
-        employeeShifts: { include: { shift: true } },
-      },
-    });
+    // Default coordinates for HR if not provided
+    if (latitude === undefined || longitude === undefined) {
+      latitude = 0;
+      longitude = 0;
+    }
+
+    let employee: any = employeeId
+      ? await prisma.employee.findUnique({
+          where: { id: String(employeeId) },
+          include: {
+            shopAssignments: { include: { shop: true } },
+            employeeShifts: { include: { shift: true } },
+          },
+        })
+      : null;
+
+    if (!employee && isHr && req.user?.id) {
+      employee = await prisma.employee.findFirst({
+        where: { userId: req.user.id },
+        include: {
+          shopAssignments: { include: { shop: true } },
+          employeeShifts: { include: { shift: true } },
+        },
+      });
+
+      if (!employee) {
+        employee = await prisma.employee.create({
+          data: {
+            userId: req.user.id,
+            employeeCode: `HR-${Date.now().toString().slice(-4)}`,
+            fullName: req.user.name || 'HR Manager',
+            email: req.user.email || 'hr@kvrbest.com',
+            phone: '+919999999999',
+            designation: 'HR Operations Manager',
+            department: 'Human Resources',
+            employmentStatus: 'ACTIVE',
+            employeeType: 'PERMANENT',
+          },
+          include: {
+            shopAssignments: { include: { shop: true } },
+            employeeShifts: { include: { shift: true } },
+          },
+        });
+      }
+    }
 
     if (!employee) {
       return res.status(404).json({ success: false, message: 'Employee not found' });
     }
 
     // Determine target shop
-    const targetShopId = shopId ? String(shopId) : employee.currentShopId || employee.shopAssignments[0]?.shopId;
+    let targetShopId = shopId ? String(shopId) : employee.currentShopId || employee.shopAssignments[0]?.shopId;
+    if (!targetShopId && isHr) {
+      const defaultShop = await prisma.shop.findFirst();
+      targetShopId = defaultShop?.id;
+    }
+
     if (!targetShopId) {
       return res.status(400).json({ success: false, message: 'No shop assigned to employee' });
     }
@@ -96,20 +154,27 @@ export async function checkIn(req: AuthRequest, res: Response) {
       return res.status(400).json({ success: false, message: 'No active shift found' });
     }
 
-    // Server-side Geofence Validation
-    const { isWithin, distance } = validateGeofence(
-      parseFloat(latitude),
-      parseFloat(longitude),
-      shop.latitude,
-      shop.longitude,
-      shop.geofenceRadius
-    );
+    // Server-side Geofence Validation: BYPASSED FOR HR
+    let isWithin = true;
+    let distance = 0;
+
+    if (!isHr) {
+      const geoCheck = validateGeofence(
+        parseFloat(latitude),
+        parseFloat(longitude),
+        shop.latitude,
+        shop.longitude,
+        shop.geofenceRadius
+      );
+      isWithin = geoCheck.isWithin;
+      distance = geoCheck.distance;
+    }
 
     const now = new Date();
     // Use UTC midnight for exact MySQL @db.Date consistency
     const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
 
-    // If OUTSIDE geofence -> REJECT & LOG
+    // If OUTSIDE geofence -> REJECT & LOG (Only for non-HR)
     if (!isWithin) {
       const errorMsg = `INVALID LOCATION: You are not at your assigned workplace. Please proceed to your assigned shop (${Math.round(distance)}m away, allowed radius ${shop.geofenceRadius}m).`;
 
@@ -264,9 +329,17 @@ export async function checkIn(req: AuthRequest, res: Response) {
 export async function checkOut(req: AuthRequest, res: Response) {
   try {
     let { employeeId, shopId, shiftId, latitude, longitude, accuracy } = req.body;
+    const isHr = req.user?.role === 'HR';
 
     if (!employeeId && req.user?.employeeId) {
       employeeId = req.user.employeeId;
+    }
+
+    if (!employeeId && isHr && req.user?.id) {
+      const hrEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
+      if (hrEmp) {
+        employeeId = hrEmp.id;
+      }
     }
 
     if (!employeeId) {
@@ -298,7 +371,7 @@ export async function checkOut(req: AuthRequest, res: Response) {
     const durationMinutes = Math.max(1, Math.round(diffMs / (1000 * 60)));
 
     let distance = 0;
-    if (latitude && longitude && attendance.shop) {
+    if (!isHr && latitude && longitude && attendance.shop) {
       const geoCheck = validateGeofence(
         parseFloat(latitude),
         parseFloat(longitude),
