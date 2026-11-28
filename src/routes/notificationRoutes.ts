@@ -13,6 +13,6 @@ router.use(authenticateToken);
 router.get('/', getNotifications);
 router.put('/:id/read', markNotificationAsRead);
 router.put('/read-all', markAllNotificationsAsRead);
-router.post('/send', requireRole(['SUPER_ADMIN', 'HR']), sendNotification);
+router.post('/send', requireRole(['SUPER_ADMIN', 'ADMIN', 'HR', 'SUPERVISOR']), sendNotification);
 
 export default router;

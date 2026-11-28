@@ -101,7 +101,11 @@ if (process.env.VERCEL) {
 // Start Server
 if (!process.env.VERCEL) app.listen(Number(PORT), '0.0.0.0', () => {
   // Shows every way to reach this backend (localhost, USB/ADB reverse, Wi-Fi LAN) and keeps USB forwarding alive.
-  startConnectivityWatcher(PORT).catch((e) => console.error('Connectivity check failed:', e?.message || e));
+  if (process.env.RENDER || process.env.NODE_ENV === 'production') {
+    console.log(`KVR BEST backend listening on port ${PORT} (hosted: USB/Wi-Fi helper skipped)`);
+  } else {
+    startConnectivityWatcher(PORT).catch((e) => console.error('Connectivity check failed:', e?.message || e));
+  }
   // Create the initial admin (from ADMIN_USERNAME / ADMIN_INITIAL_PASSWORD) if it does not exist yet.
   ensureInitialAdmin().catch((e) => console.error('Initial admin setup failed:', String(e?.message || e).split('\n').pop()));
 });
