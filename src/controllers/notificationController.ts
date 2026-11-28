@@ -68,7 +68,7 @@ export async function sendNotification(req: AuthRequest, res: Response) {
 
     if (target === 'ALL') {
       const users = await prisma.user.findMany({
-        where: { status: 'ACTIVE' },
+        where: { status: { not: 'INACTIVE' } },
         select: { id: true },
       });
       recipientUserIds = users.map((u) => u.id);
@@ -79,11 +79,11 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       }
       const [empAssignments, directEmps, supShops] = await Promise.all([
         prisma.employeeShopAssignment.findMany({
-          where: { shopId: targetShopId, status: 'ACTIVE' },
+          where: { shopId: targetShopId },
           include: { employee: { select: { userId: true } } },
         }),
         prisma.employee.findMany({
-          where: { currentShopId: targetShopId, employmentStatus: 'ACTIVE' },
+          where: { currentShopId: targetShopId },
           select: { userId: true },
         }),
         prisma.supervisorShop.findMany({
@@ -99,44 +99,53 @@ export async function sendNotification(req: AuthRequest, res: Response) {
     } else if (target === 'GROUP') {
       if (groupType === 'SUPERVISORS') {
         const sups = await prisma.supervisor.findMany({
-          where: { status: 'ACTIVE' },
           select: { userId: true },
         });
         recipientUserIds = sups.map((s) => s.userId).filter(Boolean) as string[];
       } else if (groupType === 'PERMANENT') {
         const emps = await prisma.employee.findMany({
-          where: { employeeType: 'PERMANENT', employmentStatus: 'ACTIVE' },
+          where: { employeeType: 'PERMANENT', employmentStatus: { not: 'TERMINATED' } },
           select: { userId: true },
         });
         recipientUserIds = emps.map((e) => e.userId).filter(Boolean) as string[];
       } else if (groupType === 'TEMPORARY') {
         const emps = await prisma.employee.findMany({
-          where: { employeeType: 'TEMPORARY', employmentStatus: 'ACTIVE' },
+          where: { employeeType: 'TEMPORARY', employmentStatus: { not: 'TERMINATED' } },
           select: { userId: true },
         });
         recipientUserIds = emps.map((e) => e.userId).filter(Boolean) as string[];
       } else if (groupType === 'MARKETING') {
         const emps = await prisma.employee.findMany({
-          where: { employeeType: 'MARKETING_EXECUTIVE', employmentStatus: 'ACTIVE' },
+          where: { employeeType: 'MARKETING_EXECUTIVE', employmentStatus: { not: 'TERMINATED' } },
           select: { userId: true },
         });
         recipientUserIds = emps.map((e) => e.userId).filter(Boolean) as string[];
       }
     } else if (target === 'INDIVIDUAL' && Array.isArray(userIds)) {
       const cleanIds = userIds.map((x) => String(x)).filter(Boolean);
+      const foundUserIds = new Set<string>();
+
+      // 1. Direct Users
       const directUsers = await prisma.user.findMany({
-        where: { id: { in: cleanIds }, status: 'ACTIVE' },
+        where: { id: { in: cleanIds } },
         select: { id: true },
       });
-      const foundUserIds = new Set(directUsers.map((u) => u.id));
-      const missingIds = cleanIds.filter((id) => !foundUserIds.has(id));
-      if (missingIds.length > 0) {
-        const emps = await prisma.employee.findMany({
-          where: { id: { in: missingIds } },
-          select: { userId: true },
-        });
-        emps.forEach((e) => { if (e.userId) foundUserIds.add(e.userId); });
-      }
+      directUsers.forEach((u) => foundUserIds.add(u.id));
+
+      // 2. Employees (by id or userId)
+      const emps = await prisma.employee.findMany({
+        where: { OR: [{ id: { in: cleanIds } }, { userId: { in: cleanIds } }] },
+        select: { userId: true },
+      });
+      emps.forEach((e) => { if (e.userId) foundUserIds.add(e.userId); });
+
+      // 3. Supervisors (by id or userId)
+      const sups = await prisma.supervisor.findMany({
+        where: { OR: [{ id: { in: cleanIds } }, { userId: { in: cleanIds } }] },
+        select: { userId: true },
+      });
+      sups.forEach((s) => { if (s.userId) foundUserIds.add(s.userId); });
+
       recipientUserIds = Array.from(foundUserIds);
     }
 
