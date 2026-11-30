@@ -106,6 +106,9 @@ export async function createShop(req: AuthRequest, res: Response) {
       geofenceRadius,
       openingTime,
       closingTime,
+      hasShifts,
+      shiftType,
+      applicableShiftIds,
       supervisorIds,
     } = req.body;
 
@@ -133,6 +136,9 @@ export async function createShop(req: AuthRequest, res: Response) {
         geofenceRadius: geofenceRadius ? parseFloat(geofenceRadius) : 100.0,
         openingTime: openingTime || '06:00',
         closingTime: closingTime || '22:00',
+        hasShifts: Boolean(hasShifts),
+        shiftType: hasShifts ? (shiftType || 'DAY') : null,
+        applicableShiftIds: hasShifts && Array.isArray(applicableShiftIds) ? applicableShiftIds.map(String) : [],
         status: 'ACTIVE',
       },
     });
@@ -171,6 +177,9 @@ export async function updateShop(req: AuthRequest, res: Response) {
       geofenceRadius,
       openingTime,
       closingTime,
+      hasShifts,
+      shiftType,
+      applicableShiftIds,
       status,
       supervisorIds,
     } = req.body;
@@ -192,6 +201,9 @@ export async function updateShop(req: AuthRequest, res: Response) {
         geofenceRadius: geofenceRadius !== undefined ? parseFloat(geofenceRadius) : undefined,
         openingTime,
         closingTime,
+        hasShifts: hasShifts !== undefined ? Boolean(hasShifts) : undefined,
+        shiftType: hasShifts !== undefined ? (hasShifts ? (shiftType || 'DAY') : null) : undefined,
+        applicableShiftIds: applicableShiftIds !== undefined ? (Array.isArray(applicableShiftIds) ? applicableShiftIds.map(String) : []) : undefined,
         status,
       },
     });
