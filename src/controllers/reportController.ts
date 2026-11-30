@@ -61,12 +61,31 @@ export async function getAttendanceReports(req: AuthRequest, res: Response) {
       orderBy: { date: 'desc' },
     });
 
-    const invalidGPSLogs = await prisma.attendanceLocation.findMany({
+    const rawInvalidGPSLogs = await prisma.attendanceLocation.findMany({
       where: { status: 'REJECTED' },
       include: { shop: true },
       orderBy: { timestamp: 'desc' },
       take: 50,
     });
+
+    const empIds = [...new Set(rawInvalidGPSLogs.map((l) => l.employeeId).filter(Boolean))];
+    const employees = await prisma.employee.findMany({
+      where: { id: { in: empIds } },
+      select: {
+        id: true,
+        fullName: true,
+        employeeCode: true,
+        department: true,
+        designation: true,
+        employeeType: true,
+      },
+    });
+    const empMap = new Map(employees.map((e) => [e.id, e]));
+
+    const invalidGPSLogs = rawInvalidGPSLogs.map((log) => ({
+      ...log,
+      employee: empMap.get(log.employeeId) || null,
+    }));
 
     return res.json({
       success: true,
