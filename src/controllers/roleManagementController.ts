@@ -95,23 +95,11 @@ async function findDuplicates(
 ): Promise<Record<string, string>> {
   const notSelf = excludeUserId ? { NOT: { id: excludeUserId } } : {};
   const dup: Record<string, string> = {};
-  const first = str(p.firstName);
-  const last = str(p.lastName);
   const rawPhone = str(p.phone).replace(/\D/g, '');
   const phone = rawPhone.length > 10 && rawPhone.startsWith('91') ? rawPhone.slice(-10) : rawPhone;
   const email = str(p.email).toLowerCase();
 
-  if (first && last) {
-    const full = `${first} ${last}`;
-    const hit = await prisma.user.findFirst({
-      where: {
-        ...notSelf,
-        OR: [{ AND: [{ firstName: ci(first) }, { lastName: ci(last) }] }, { name: ci(full) }],
-      },
-      select: { id: true },
-    });
-    if (hit) dup.name = 'Name already exists';
-  }
+  // Names may repeat (different people can share a name); only phone and email must be unique.
   if (
     phone &&
     (await prisma.user.findFirst({
@@ -490,11 +478,26 @@ export async function previewCredentials(req: AuthRequest, res: Response) {
     const next = await peekNext(role);
     return res.json({
       success: true,
-      credentials: { username: next.username, password: DEFAULT_PASSWORD[role], employeeCode: next.employeeCode },
+      credentials: { username: next.username, password: DEFAULT_PASSWORD[role], employeeCode: role === 'HR' ? `HR-${next.username.toUpperCase()}` : role === 'SUPERVISOR' ? next.supervisorCode : next.employeeCode },
     });
   } catch (e) {
     return sendError(res, e);
   }
+}
+
+const CODE_RX = /^[A-Z0-9][A-Z0-9_-]{2,19}$/;
+
+/** Optional Employee ID typed by the admin. Returns '' when blank; throws when invalid or already used. */
+async function resolveCustomCode(raw: any): Promise<string> {
+  const code = str(raw).toUpperCase();
+  if (!code) return '';
+  if (!CODE_RX.test(code)) throw new ApiError(400, 'Employee ID must be 3-20 letters, numbers, - or _', 'employeeCode');
+  const [emp, sup] = await Promise.all([
+    prisma.employee.findFirst({ where: { employeeCode: code }, select: { id: true } }),
+    prisma.supervisor.findFirst({ where: { supervisorCode: code }, select: { id: true } }),
+  ]);
+  if (emp || sup) throw new ApiError(409, 'Employee ID already exists', 'employeeCode');
+  return code;
 }
 
 export async function createUser(req: AuthRequest, res: Response) {
@@ -535,6 +538,11 @@ export async function createUser(req: AuthRequest, res: Response) {
     for (let i = 0; i < 5 && (await prisma.user.findFirst({ where: { username: ci(ids.username) }, select: { id: true } })); i++) {
       ids = await takeNext(role);
     }
+    const customCode = await resolveCustomCode(b.employeeCode);
+    if (customCode) {
+      if (role === 'SUPERVISOR') ids = { ...ids, supervisorCode: customCode, employeeCode: customCode };
+      else ids = { ...ids, employeeCode: customCode };
+    }
     const passwordHash = await bcrypt.hash(password, 10);
     const fullName = `${profile.firstName} ${profile.lastName}`;
 
@@ -570,9 +578,9 @@ export async function createUser(req: AuthRequest, res: Response) {
             department: 'Field Operations',
           },
         });
-        for (const sId of supervisorAssign.shopIds) {
-          await tx.supervisorShop.create({ data: { supervisorId: sup.id, shopId: sId } });
-        }
+        await tx.supervisorShop.createMany({
+          data: supervisorAssign.shopIds.map((sId) => ({ supervisorId: sup.id, shopId: sId })),
+        });
 
         const primaryShopId = supervisorAssign.shopIds[0];
         const emp = await tx.employee.create({
@@ -594,16 +602,14 @@ export async function createUser(req: AuthRequest, res: Response) {
             pinCode: profile.pinCode,
           },
         });
-        for (let i = 0; i < supervisorAssign.shopIds.length; i++) {
-          await tx.employeeShopAssignment.create({
-            data: {
-              employeeId: emp.id,
-              shopId: supervisorAssign.shopIds[i],
-              isPrimary: i === 0,
-              status: 'ACTIVE',
-            },
-          });
-        }
+        await tx.employeeShopAssignment.createMany({
+          data: supervisorAssign.shopIds.map((shopId, i) => ({
+            employeeId: emp.id,
+            shopId,
+            isPrimary: i === 0,
+            status: 'ACTIVE',
+          })),
+        });
       }
 
       if (role === 'HR') {
@@ -613,7 +619,7 @@ export async function createUser(req: AuthRequest, res: Response) {
 
         const emp = await tx.employee.create({
           data: {
-            employeeCode: `HR-${ids.username.toUpperCase()}`,
+            employeeCode: customCode || `HR-${ids.username.toUpperCase()}`,
             userId: user.id,
             fullName,
             email: profile.email,
@@ -717,7 +723,7 @@ export async function createUser(req: AuthRequest, res: Response) {
       success: true,
       message: 'Account Created Successfully!',
       user: toDto(full),
-      credentials: { username: ids.username, password, employeeCode: ids.employeeCode },
+      credentials: { username: ids.username, password, employeeCode: customCode || (toDto(full) as any).employeeCode || ids.employeeCode },
     });
   } catch (e) {
     return sendError(res, e);
@@ -780,9 +786,9 @@ export async function updateUser(req: AuthRequest, res: Response) {
           data: { fullName, phone: profile.phone, hrUserId: supAssign.hrUserId },
         });
         await tx.supervisorShop.deleteMany({ where: { supervisorId: existing.supervisor.id } });
-        for (const sId of supAssign.shopIds) {
-          await tx.supervisorShop.create({ data: { supervisorId: existing.supervisor.id, shopId: sId } });
-        }
+        await tx.supervisorShop.createMany({
+          data: supAssign.shopIds.map((sId) => ({ supervisorId: existing.supervisor!.id, shopId: sId })),
+        });
         // keep the HR -> Supervisor -> Employee chain consistent
         await tx.employee.updateMany({ where: { supervisorId: existing.supervisor.id }, data: { hrUserId: supAssign.hrUserId } });
         if (existing.employee) {
@@ -801,16 +807,14 @@ export async function updateUser(req: AuthRequest, res: Response) {
             },
           });
           await tx.employeeShopAssignment.deleteMany({ where: { employeeId: existing.employee.id } });
-          for (let i = 0; i < supAssign.shopIds.length; i++) {
-            await tx.employeeShopAssignment.create({
-              data: {
-                employeeId: existing.employee.id,
-                shopId: supAssign.shopIds[i],
-                isPrimary: i === 0,
-                status: 'ACTIVE',
-              },
-            });
-          }
+          await tx.employeeShopAssignment.createMany({
+            data: supAssign.shopIds.map((shopId, i) => ({
+              employeeId: existing.employee!.id,
+              shopId,
+              isPrimary: i === 0,
+              status: 'ACTIVE' as const,
+            })),
+          });
         }
       }
       if (existing.employee && empAssign) {

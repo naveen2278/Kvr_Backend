@@ -1,6 +1,6 @@
 import { Response } from 'express';
 import prisma from '../config/db';
-import { AuthRequest } from '../middleware/auth';
+import { AuthRequest, createAuditLog } from '../middleware/auth';
 
 export async function getAuditLogs(req: AuthRequest, res: Response) {
   try {
@@ -22,59 +22,245 @@ export async function getAuditLogs(req: AuthRequest, res: Response) {
   }
 }
 
-const DEFAULT_MATRIX: Record<string, string[]> = {
-  HR: ['DASHBOARD_VIEW', 'EMPLOYEE_MANAGE', 'SHOP_MANAGE', 'VENDOR_MANAGE', 'SHIFT_MANAGE', 'ATTENDANCE_VIEW', 'LEAVE_MANAGE', 'REPORTS_VIEW'],
-  SUPERVISOR: ['DASHBOARD_VIEW', 'SHIFT_MANAGE', 'ATTENDANCE_VIEW', 'LEAVE_MANAGE', 'REPORTS_VIEW'],
-  EMPLOYEE: ['ATTENDANCE_PUNCH', 'LEAVE_APPLY'],
+export const DEFAULT_MATRIX: Record<string, string[]> = {
+  HR: [
+    'DASHBOARD_VIEW',
+    'EMPLOYEE_MANAGE',
+    'SHOP_MANAGE',
+    'VENDOR_MANAGE',
+    'SHIFT_MANAGE',
+    'ATTENDANCE_VIEW',
+    'LEAVE_MANAGE',
+    'REPORTS_VIEW',
+  ],
+  SUPERVISOR: [
+    'DASHBOARD_VIEW',
+    'SHIFT_MANAGE',
+    'ATTENDANCE_VIEW',
+    'LEAVE_MANAGE',
+    'REPORTS_VIEW',
+  ],
+  EMPLOYEE: [
+    'ATTENDANCE_PUNCH',
+    'LEAVE_APPLY',
+  ],
 };
 
-/** The matrix is fixed: every load re-applies the default permissions so the screen always shows them. */
-async function ensureDefaultMatrix() {
+const PERMISSION_ORDER: string[] = [
+  'DASHBOARD_VIEW',
+  'EMPLOYEE_MANAGE',
+  'SHOP_MANAGE',
+  'VENDOR_MANAGE',
+  'SHIFT_MANAGE',
+  'ATTENDANCE_VIEW',
+  'ATTENDANCE_PUNCH',
+  'LEAVE_MANAGE',
+  'LEAVE_APPLY',
+  'MARKETING_MANAGE',
+  'REPORTS_VIEW',
+  'SETTINGS_MANAGE',
+];
+
+/**
+ * Ensures default permissions exist in MongoDB.
+ * force = false: only initializes roles that have 0 permissions (preserves saved customizations).
+ * force = true: wipes and restores the system DEFAULT_MATRIX.
+ */
+export async function ensureDefaultMatrix(force = false) {
   const roles = await prisma.role.findMany();
   const perms = await prisma.permission.findMany();
-  const current = await prisma.rolePermission.findMany();
-  const has = new Set(current.map((c) => `${c.roleId}:${c.permissionId}`));
-  const want = new Set<string>();
 
-  for (const r of roles) {
-    if (r.name === 'MARKETING_EXECUTIVE') continue;
-    const codes = r.name === 'SUPER_ADMIN' ? perms.map((p) => p.code) : DEFAULT_MATRIX[r.name] || [];
-    for (const p of perms.filter((x) => codes.includes(x.code))) {
-      const key = `${r.id}:${p.id}`;
-      want.add(key);
-      if (!has.has(key)) {
-        await prisma.rolePermission.create({ data: { roleId: r.id, permissionId: p.id } }).catch(() => {});
+  // Super Admin always maintains all permissions
+  const superAdminRole = roles.find((r) => r.name === 'SUPER_ADMIN');
+  if (superAdminRole) {
+    const superAdminRps = await prisma.rolePermission.findMany({
+      where: { roleId: superAdminRole.id },
+    });
+    const superAdminPermIds = new Set(superAdminRps.map((rp) => rp.permissionId));
+    for (const p of perms) {
+      if (!superAdminPermIds.has(p.id)) {
+        await prisma.rolePermission.create({
+          data: { roleId: superAdminRole.id, permissionId: p.id },
+        }).catch(() => {});
       }
     }
   }
-  for (const c of current) {
-    const role = roles.find((r) => r.id === c.roleId);
-    if (!role || role.name === 'MARKETING_EXECUTIVE') continue;
-    if (!want.has(`${c.roleId}:${c.permissionId}`)) {
-      await prisma.rolePermission.deleteMany({ where: { roleId: c.roleId, permissionId: c.permissionId } });
+
+  // HR, Supervisor, Employee
+  for (const r of roles) {
+    if (r.name === 'SUPER_ADMIN' || r.name === 'MARKETING_EXECUTIVE') continue;
+    const defaultCodes = DEFAULT_MATRIX[r.name] || [];
+    const currentRps = await prisma.rolePermission.findMany({ where: { roleId: r.id } });
+
+    if (force || currentRps.length === 0) {
+      if (force && currentRps.length > 0) {
+        await prisma.rolePermission.deleteMany({ where: { roleId: r.id } });
+      }
+      const targetPerms = perms.filter((p) => defaultCodes.includes(p.code));
+      for (const p of targetPerms) {
+        await prisma.rolePermission.create({
+          data: { roleId: r.id, permissionId: p.id },
+        }).catch(() => {});
+      }
     }
   }
 }
 
 export async function getRolesAndPermissions(req: AuthRequest, res: Response) {
   try {
-    // Best effort: keep the stored matrix in step with the defaults (errors are logged, not hidden)
-    await ensureDefaultMatrix().catch((e) => console.error('Permission matrix sync failed:', e?.message || e));
+    // Only seed missing/empty roles, never overwrite saved changes
+    await ensureDefaultMatrix(false).catch((e) =>
+      console.error('Permission matrix check failed:', e?.message || e)
+    );
 
-    const permissions = await prisma.permission.findMany();
+    const rawPermissions = await prisma.permission.findMany();
+    const permissions = [...rawPermissions].sort((a, b) => {
+      const idxA = PERMISSION_ORDER.indexOf(a.code);
+      const idxB = PERMISSION_ORDER.indexOf(b.code);
+      if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+      if (idxA !== -1) return -1;
+      if (idxB !== -1) return 1;
+      return a.name.localeCompare(b.name);
+    });
 
-    // The matrix is fixed, so the response is built straight from the defaults.
     const roleNames = ['SUPER_ADMIN', 'HR', 'SUPERVISOR', 'EMPLOYEE'];
+    const rolesFromDb = await prisma.role.findMany({
+      where: { name: { in: roleNames } },
+      include: {
+        permissions: {
+          include: {
+            permission: true,
+          },
+        },
+      },
+    });
+
     const roles = roleNames.map((name) => {
-      const codes = name === 'SUPER_ADMIN' ? permissions.map((p) => p.code) : DEFAULT_MATRIX[name] || [];
+      const r = rolesFromDb.find((x) => x.name === name);
+      if (name === 'SUPER_ADMIN') {
+        return {
+          id: r?.id,
+          name,
+          displayName: r?.displayName || 'Super Administrator',
+          permissions: permissions.map((p) => ({ permission: p })),
+        };
+      }
       return {
+        id: r?.id,
         name,
-        permissions: permissions.filter((p) => codes.includes(p.code)).map((p) => ({ permission: p })),
+        displayName: r?.displayName || name,
+        permissions: r?.permissions || [],
       };
     });
 
     return res.json({ success: true, roles, permissions });
   } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function updateRolesAndPermissions(req: AuthRequest, res: Response) {
+  try {
+    const { matrix, reset } = req.body;
+
+    if (reset) {
+      await ensureDefaultMatrix(true);
+      await createAuditLog(
+        req.user?.id,
+        'RESET_ROLES_PERMISSIONS',
+        'RolePermission',
+        undefined,
+        'Reset role permissions matrix to system defaults',
+        req
+      );
+      return getRolesAndPermissions(req, res);
+    }
+
+    if (!matrix || typeof matrix !== 'object') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid permissions matrix payload. Expected { matrix: { [role]: [permissionCodes] } }',
+      });
+    }
+
+    const allRoles = await prisma.role.findMany();
+    const allPerms = await prisma.permission.findMany();
+
+    const allowedTargetRoles = ['HR', 'SUPERVISOR', 'EMPLOYEE'];
+    const updatedRoleNames: string[] = [];
+
+    for (const [roleName, codes] of Object.entries(matrix)) {
+      if (!allowedTargetRoles.includes(roleName)) continue;
+      if (!Array.isArray(codes)) continue;
+
+      const role = allRoles.find((r) => r.name === roleName);
+      if (!role) continue;
+
+      const targetPerms = allPerms.filter((p) => (codes as string[]).includes(p.code));
+      const targetPermIds = targetPerms.map((p) => p.id);
+
+      // Remove current role permissions
+      await prisma.rolePermission.deleteMany({
+        where: { roleId: role.id },
+      });
+
+      // Insert updated role permissions
+      if (targetPermIds.length > 0) {
+        await prisma.rolePermission.createMany({
+          data: targetPermIds.map((pId) => ({
+            roleId: role.id,
+            permissionId: pId,
+          })),
+        });
+      }
+
+      updatedRoleNames.push(roleName);
+    }
+
+    // Ensure SUPER_ADMIN has all permissions
+    const superAdmin = allRoles.find((r) => r.name === 'SUPER_ADMIN');
+    if (superAdmin) {
+      const saExisting = await prisma.rolePermission.findMany({ where: { roleId: superAdmin.id } });
+      const saHasIds = new Set(saExisting.map((x) => x.permissionId));
+      for (const p of allPerms) {
+        if (!saHasIds.has(p.id)) {
+          await prisma.rolePermission.create({
+            data: { roleId: superAdmin.id, permissionId: p.id },
+          }).catch(() => {});
+        }
+      }
+    }
+
+    await createAuditLog(
+      req.user?.id,
+      'UPDATE_ROLES_PERMISSIONS',
+      'RolePermission',
+      undefined,
+      `Updated permissions matrix for: ${updatedRoleNames.join(', ')}`,
+      req
+    );
+
+    return getRolesAndPermissions(req, res);
+  } catch (error: any) {
+    console.error('Failed to update roles & permissions:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function resetRolesAndPermissions(req: AuthRequest, res: Response) {
+  try {
+    await ensureDefaultMatrix(true);
+    await createAuditLog(
+      req.user?.id,
+      'RESET_ROLES_PERMISSIONS',
+      'RolePermission',
+      undefined,
+      'Reset role permissions matrix to system defaults',
+      req
+    );
+    return getRolesAndPermissions(req, res);
+  } catch (error: any) {
+    console.error('Failed to reset roles & permissions:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }

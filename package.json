@@ -14,7 +14,8 @@
     "db:check": "tsx src/prisma/check.ts",
     "db:inspect": "tsx src/prisma/inspect.ts",
     "db:set": "tsx src/prisma/set-db.ts",
-    "admin:init": "tsx src/prisma/admin-init.ts"
+    "admin:init": "tsx src/prisma/admin-init.ts",
+    "hr:ids": "tsx src/prisma/hr-ids.ts"
   },
   "dependencies": {
     "@prisma/client": "^5.22.0",

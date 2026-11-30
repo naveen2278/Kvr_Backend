@@ -183,7 +183,7 @@ export async function createEmployee(req: AuthRequest, res: Response) {
     let employeeCode: string;
     if (roleName === 'HR') {
       const seq = await takeNext('HR');
-      employeeCode = seq.employeeCode || `HR-${Date.now().toString().slice(-4)}`;
+      employeeCode = `HR-${seq.username.toUpperCase()}`;
     } else if (roleName === 'SUPERVISOR') {
       const seq = await takeNext('SUPERVISOR');
       employeeCode = seq.employeeCode || `SUP${Date.now().toString().slice(-3)}`;
