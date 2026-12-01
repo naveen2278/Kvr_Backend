@@ -14,6 +14,7 @@ import {
   resetUserPassword,
   listMarketingLocations,
   createMarketingLocation,
+  getRoleMap,
 } from '../controllers/roleManagementController';
 import { getCountries, getStates, getDistricts, getPinCodes } from '../controllers/geoController';
 import { authenticateToken, requireRole } from '../middleware/auth';
@@ -25,6 +26,7 @@ router.use(authenticateToken);
 router.use(requireRole(['SUPER_ADMIN']));
 
 router.get('/summary', getSummary);
+router.get('/role-map', getRoleMap);
 router.get('/options', getOptions);
 router.get('/supervisors', getSupervisorOptions);
 router.get('/next-credentials', previewCredentials);

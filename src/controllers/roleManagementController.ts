@@ -1047,3 +1047,188 @@ export async function deleteUser(req: AuthRequest, res: Response) {
     return sendError(res, e);
   }
 }
+
+export async function getRoleMap(req: AuthRequest, res: Response) {
+  try {
+    const [hrUsers, supervisors, employees, allShops] = await Promise.all([
+      prisma.user.findMany({
+        where: { role: { name: 'HR' } },
+        include: {
+          employee: {
+            include: {
+              shopAssignments: { where: { status: 'ACTIVE' }, include: { shop: true } },
+            },
+          },
+        },
+        orderBy: { name: 'asc' },
+      }),
+      prisma.supervisor.findMany({
+        include: {
+          user: { select: { id: true, name: true, username: true, phone: true, email: true, status: true, district: true } },
+          assignedShops: { include: { shop: true } },
+        },
+        orderBy: { fullName: 'asc' },
+      }),
+      prisma.employee.findMany({
+        where: {
+          OR: [
+            { userId: null },
+            { user: { role: { name: { in: ['EMPLOYEE', 'MARKETING_EXECUTIVE'] } } } },
+          ],
+        },
+        include: {
+          user: { select: { id: true, username: true, status: true, role: { select: { name: true } } } },
+          shopAssignments: { where: { status: 'ACTIVE' }, include: { shop: true } },
+          marketingLocation: true,
+        },
+        orderBy: { fullName: 'asc' },
+      }),
+      prisma.shop.findMany({
+        select: { id: true, shopCode: true, name: true, district: true, state: true, status: true },
+      }),
+    ]);
+
+    const shopById = new Map(allShops.map((s) => [s.id, s]));
+    const fmtShop = (s: any) =>
+      s ? { id: s.id, shopCode: s.shopCode, name: s.name, district: s.district || null } : null;
+
+    const fmtEmployee = (e: any) => {
+      const assignedShop =
+        e.shopAssignments?.[0]?.shop ||
+        (e.currentShopId ? shopById.get(e.currentShopId) : null) ||
+        null;
+      const workType =
+        e.assignmentType ||
+        (e.user?.role?.name === 'MARKETING_EXECUTIVE' || e.employeeType === 'MARKETING_EXECUTIVE'
+          ? 'MARKETING'
+          : 'SHOP');
+      return {
+        id: e.id,
+        userId: e.userId,
+        fullName: e.fullName,
+        employeeCode: e.employeeCode,
+        username: e.user?.username || null,
+        phone: e.phone || null,
+        status: e.user?.status || e.employmentStatus || 'ACTIVE',
+        workType,
+        employeeType: e.employeeType,
+        designation: e.designation,
+        department: e.department,
+        supervisorId: e.supervisorId || null,
+        hrUserId: e.hrUserId || null,
+        shop: fmtShop(assignedShop),
+        marketingLocation: e.marketingLocation
+          ? {
+              id: e.marketingLocation.id,
+              name: e.marketingLocation.name,
+              area: e.marketingLocation.area || null,
+              district: e.marketingLocation.district || null,
+            }
+          : null,
+      };
+    };
+
+    const empsBySup = new Map<string, any[]>();
+    const directEmpsByHr = new Map<string, any[]>();
+    const unassignedEmployees: any[] = [];
+
+    for (const rawEmp of employees) {
+      const emp = fmtEmployee(rawEmp);
+      if (emp.supervisorId) {
+        const list = empsBySup.get(emp.supervisorId) || [];
+        list.push(emp);
+        empsBySup.set(emp.supervisorId, list);
+      } else if (emp.hrUserId) {
+        const list = directEmpsByHr.get(emp.hrUserId) || [];
+        list.push(emp);
+        directEmpsByHr.set(emp.hrUserId, list);
+      } else {
+        unassignedEmployees.push(emp);
+      }
+    }
+
+    const supsByHr = new Map<string, any[]>();
+    const unassignedSupervisors: any[] = [];
+
+    for (const sup of supervisors) {
+      const supShops = (sup.assignedShops || [])
+        .map((ss) => fmtShop(ss.shop))
+        .filter(Boolean) as any[];
+      const supEmps = empsBySup.get(sup.id) || [];
+      const formattedSup = {
+        id: sup.id,
+        userId: sup.userId,
+        name: sup.user?.name || sup.fullName,
+        username: sup.user?.username || null,
+        supervisorCode: sup.supervisorCode,
+        phone: sup.user?.phone || sup.phone || null,
+        status: sup.user?.status || sup.status || 'ACTIVE',
+        district: sup.user?.district || null,
+        shops: supShops,
+        employees: supEmps,
+      };
+
+      if (sup.hrUserId) {
+        const list = supsByHr.get(sup.hrUserId) || [];
+        list.push(formattedSup);
+        supsByHr.set(sup.hrUserId, list);
+      } else {
+        unassignedSupervisors.push(formattedSup);
+      }
+    }
+
+    const hrs = hrUsers.map((hr) => {
+      const workplaceShop =
+        hr.employee?.shopAssignments?.[0]?.shop ||
+        (hr.employee?.currentShopId ? shopById.get(hr.employee.currentShopId) : null) ||
+        null;
+
+      const hrSups = supsByHr.get(hr.id) || [];
+      const hrDirectEmps = directEmpsByHr.get(hr.id) || [];
+
+      // Collect unique shops under this HR (HR's workplace + all supervisors' shops + employees' shops)
+      const uniqueShops = new Map<string, any>();
+      if (workplaceShop) {
+        const fs = fmtShop(workplaceShop);
+        if (fs) uniqueShops.set(fs.id, fs);
+      }
+      for (const s of hrSups) {
+        for (const sh of s.shops) uniqueShops.set(sh.id, sh);
+        for (const em of s.employees) {
+          if (em.shop) uniqueShops.set(em.shop.id, em.shop);
+        }
+      }
+      for (const em of hrDirectEmps) {
+        if (em.shop) uniqueShops.set(em.shop.id, em.shop);
+      }
+
+      const totalEmployees =
+        hrDirectEmps.length + hrSups.reduce((sum, s) => sum + s.employees.length, 0);
+
+      return {
+        id: hr.id,
+        name: hr.name,
+        username: hr.username,
+        email: hr.email,
+        phone: hr.phone,
+        status: hr.status,
+        district: hr.district,
+        employeeCode: hr.employee?.employeeCode || null,
+        workplaceShop: fmtShop(workplaceShop),
+        shops: Array.from(uniqueShops.values()),
+        supervisors: hrSups,
+        directEmployees: hrDirectEmps,
+        totalEmployees,
+      };
+    });
+
+    return res.json({
+      success: true,
+      hrs,
+      unassignedSupervisors,
+      unassignedEmployees,
+    });
+  } catch (e) {
+    return sendError(res, e);
+  }
+}
