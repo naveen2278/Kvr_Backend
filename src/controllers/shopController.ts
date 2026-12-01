@@ -106,6 +106,8 @@ export async function createShop(req: AuthRequest, res: Response) {
       geofenceRadius,
       openingTime,
       closingTime,
+      workingDays,
+      dayTimings,
       hasShifts,
       shiftType,
       applicableShiftIds,
@@ -118,6 +120,10 @@ export async function createShop(req: AuthRequest, res: Response) {
 
     const count = await prisma.shop.count();
     const shopCode = `SHP${String(count + 1).padStart(3, '0')}`;
+    const validWorkingDays = Array.isArray(workingDays) ? workingDays.map(String) : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const firstDay = validWorkingDays[0];
+    const resolvedOpeningTime = (firstDay && dayTimings?.[firstDay]?.openingTime) || openingTime || '06:00';
+    const resolvedClosingTime = (firstDay && dayTimings?.[firstDay]?.closingTime) || closingTime || '22:00';
 
     const shop = await prisma.shop.create({
       data: {
@@ -134,8 +140,10 @@ export async function createShop(req: AuthRequest, res: Response) {
         latitude: parseFloat(latitude),
         longitude: parseFloat(longitude),
         geofenceRadius: geofenceRadius ? parseFloat(geofenceRadius) : 100.0,
-        openingTime: openingTime || '06:00',
-        closingTime: closingTime || '22:00',
+        openingTime: resolvedOpeningTime,
+        closingTime: resolvedClosingTime,
+        workingDays: validWorkingDays,
+        dayTimings: dayTimings && typeof dayTimings === 'object' ? dayTimings : undefined,
         hasShifts: Boolean(hasShifts),
         shiftType: hasShifts ? (shiftType || 'DAY') : null,
         applicableShiftIds: hasShifts && Array.isArray(applicableShiftIds) ? applicableShiftIds.map(String) : [],
@@ -177,12 +185,18 @@ export async function updateShop(req: AuthRequest, res: Response) {
       geofenceRadius,
       openingTime,
       closingTime,
+      workingDays,
+      dayTimings,
       hasShifts,
       shiftType,
       applicableShiftIds,
       status,
       supervisorIds,
     } = req.body;
+
+    const firstDay = Array.isArray(workingDays) && workingDays.length > 0 ? String(workingDays[0]) : undefined;
+    const resolvedOpeningTime = (firstDay && dayTimings?.[firstDay]?.openingTime) || openingTime;
+    const resolvedClosingTime = (firstDay && dayTimings?.[firstDay]?.closingTime) || closingTime;
 
     const shop = await prisma.shop.update({
       where: { id },
@@ -199,8 +213,10 @@ export async function updateShop(req: AuthRequest, res: Response) {
         latitude: latitude !== undefined ? parseFloat(latitude) : undefined,
         longitude: longitude !== undefined ? parseFloat(longitude) : undefined,
         geofenceRadius: geofenceRadius !== undefined ? parseFloat(geofenceRadius) : undefined,
-        openingTime,
-        closingTime,
+        openingTime: resolvedOpeningTime,
+        closingTime: resolvedClosingTime,
+        workingDays: Array.isArray(workingDays) ? workingDays.map(String) : undefined,
+        dayTimings: dayTimings && typeof dayTimings === 'object' ? dayTimings : undefined,
         hasShifts: hasShifts !== undefined ? Boolean(hasShifts) : undefined,
         shiftType: hasShifts !== undefined ? (hasShifts ? (shiftType || 'DAY') : null) : undefined,
         applicableShiftIds: applicableShiftIds !== undefined ? (Array.isArray(applicableShiftIds) ? applicableShiftIds.map(String) : []) : undefined,

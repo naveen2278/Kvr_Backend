@@ -103,6 +103,8 @@ model Shop {
   geofenceRadius Float    @default(100.0) // in meters
   openingTime    String   @default("06:00")
   closingTime    String   @default("22:00")
+  workingDays    String[] @default(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+  dayTimings     Json?
   hasShifts      Boolean  @default(false)
   shiftType      String?  @default("DAY") // DAY, WEEK, MONTH
   applicableShiftIds String[] @default([])
