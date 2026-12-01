@@ -187,12 +187,13 @@ export async function createEmployee(req: AuthRequest, res: Response) {
     } else if (roleName === 'SUPERVISOR') {
       const seq = await takeNext('SUPERVISOR');
       employeeCode = seq.employeeCode || `SUP${Date.now().toString().slice(-3)}`;
-    } else if (employeeType === 'TEMPORARY' || employeeType === 'MARKETING_EXECUTIVE') {
+    } else if (employeeType === 'MARKETING_EXECUTIVE') {
+      employeeCode = (await takeNext('EMPLOYEE', 'MARKETING')).employeeCode!;
+    } else if (employeeType === 'TEMPORARY') {
       const count = await prisma.employee.count();
-      const prefix = employeeType === 'TEMPORARY' ? 'TMP' : 'MKT';
-      employeeCode = `${prefix}${String(count + 1).padStart(3, '0')}`;
+      employeeCode = `TMP${String(count + 1).padStart(3, '0')}`;
     } else {
-      employeeCode = (await takeNext('EMPLOYEE')).employeeCode!; // shared with Role Management
+      employeeCode = (await takeNext('EMPLOYEE', 'SHOP')).employeeCode!; // shared with Role Management
     }
 
     const passwordHash = await bcrypt.hash(password || 'kvrbe123', 10);

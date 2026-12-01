@@ -21,6 +21,26 @@ export const DEFAULT_PASSWORD: Record<SeqKind, string> = {
 
 const pad = (n: number) => String(n).padStart(3, '0');
 
+/**
+ * Dynamic Employee ID prefix based on Work Type:
+ * - SHOP -> EMPS
+ * - MARKETING -> EMPM
+ * - Any newly added work type -> EMP + first alphabetic letter of work type (e.g. DELIVERY -> EMPD)
+ */
+export function employeePrefixFor(workType?: string | null): string {
+  const clean = (workType || '').trim().toUpperCase().replace(/[^A-Z]/g, '');
+  if (!clean) return 'EMP';
+  return `EMP${clean[0]}`;
+}
+
+function counterKeyFor(kind: SeqKind, workType?: string | null): string {
+  if (kind === 'EMPLOYEE') {
+    const prefix = employeePrefixFor(workType);
+    return prefix === 'EMP' ? 'EMPLOYEE' : `EMPLOYEE_${prefix}`;
+  }
+  return kind;
+}
+
 function maxOf(values: (string | null | undefined)[], rx: RegExp): number {
   let max = 0;
   for (const v of values) {
@@ -30,13 +50,14 @@ function maxOf(values: (string | null | undefined)[], rx: RegExp): number {
   return max;
 }
 
-async function floorFor(kind: SeqKind): Promise<number> {
+async function floorFor(kind: SeqKind, workType?: string | null): Promise<number> {
   if (kind === 'EMPLOYEE') {
+    const prefix = employeePrefixFor(workType);
     const rows = await prisma.employee.findMany({
-      where: { employeeCode: { startsWith: 'EMP' } },
+      where: { employeeCode: { startsWith: prefix } },
       select: { employeeCode: true },
     });
-    return maxOf(rows.map((r) => r.employeeCode), /^EMP(\d+)$/);
+    return maxOf(rows.map((r) => r.employeeCode), new RegExp(`^${prefix}(\\d+)$`));
   }
   const prefix = USERNAME_PREFIX[kind];
   const users = await prisma.user.findMany({
@@ -58,9 +79,10 @@ export interface Allocated {
   supervisorCode?: string;
 }
 
-function build(kind: SeqKind, seq: number): Allocated {
+function build(kind: SeqKind, seq: number, workType?: string | null): Allocated {
   if (kind === 'EMPLOYEE') {
-    const employeeCode = `EMP${pad(seq)}`;
+    const prefix = employeePrefixFor(workType);
+    const employeeCode = `${prefix}${pad(seq)}`;
     return { seq, employeeCode, username: `${USERNAME_PREFIX.EMPLOYEE}${employeeCode}` };
   }
   if (kind === 'SUPERVISOR') {
@@ -70,21 +92,23 @@ function build(kind: SeqKind, seq: number): Allocated {
 }
 
 /** Read-only look at what the next allocation will be (for the form preview). */
-export async function peekNext(kind: SeqKind): Promise<Allocated> {
-  const counter = await prisma.counter.findUnique({ where: { key: kind } });
-  const floor = await floorFor(kind);
-  return build(kind, Math.max(counter?.value ?? 0, floor) + 1);
+export async function peekNext(kind: SeqKind, workType?: string | null): Promise<Allocated> {
+  const key = counterKeyFor(kind, workType);
+  const counter = await prisma.counter.findUnique({ where: { key } });
+  const floor = await floorFor(kind, workType);
+  return build(kind, Math.max(counter?.value ?? 0, floor) + 1, workType);
 }
 
 /** Reserve the next value. */
-export async function takeNext(kind: SeqKind): Promise<Allocated> {
-  const floor = await floorFor(kind);
+export async function takeNext(kind: SeqKind, workType?: string | null): Promise<Allocated> {
+  const key = counterKeyFor(kind, workType);
+  const floor = await floorFor(kind, workType);
   try {
-    await prisma.counter.upsert({ where: { key: kind }, update: {}, create: { key: kind, value: floor } });
+    await prisma.counter.upsert({ where: { key }, update: {}, create: { key, value: floor } });
   } catch {
     /* concurrent first-use: the other request created it */
   }
-  await prisma.counter.updateMany({ where: { key: kind, value: { lt: floor } }, data: { value: floor } });
-  const updated = await prisma.counter.update({ where: { key: kind }, data: { value: { increment: 1 } } });
-  return build(kind, updated.value);
+  await prisma.counter.updateMany({ where: { key, value: { lt: floor } }, data: { value: floor } });
+  const updated = await prisma.counter.update({ where: { key }, data: { value: { increment: 1 } } });
+  return build(kind, updated.value, workType);
 }

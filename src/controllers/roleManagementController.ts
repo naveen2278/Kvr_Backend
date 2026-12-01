@@ -475,7 +475,8 @@ export async function previewCredentials(req: AuthRequest, res: Response) {
   try {
     const role = str(req.query.role).toUpperCase() as SeqKind;
     if (!['HR', 'SUPERVISOR', 'EMPLOYEE'].includes(role)) throw new ApiError(400, 'Invalid role', 'role');
-    const next = await peekNext(role);
+    const workType = str(req.query.workType || req.query.assignmentType).toUpperCase();
+    const next = await peekNext(role, role === 'EMPLOYEE' ? workType : undefined);
     return res.json({
       success: true,
       credentials: { username: next.username, password: DEFAULT_PASSWORD[role], employeeCode: role === 'HR' ? `HR-${next.username.toUpperCase()}` : role === 'SUPERVISOR' ? next.supervisorCode : next.employeeCode },
@@ -534,9 +535,10 @@ export async function createUser(req: AuthRequest, res: Response) {
     const roleRow = await prisma.role.findUnique({ where: { name: roleName } });
     if (!roleRow) throw new ApiError(500, `Role ${roleName} is not configured`);
 
-    let ids = await takeNext(role);
+    const empWorkType = role === 'EMPLOYEE' ? (employeeAssign?.type || str(b.assignmentType).toUpperCase()) : undefined;
+    let ids = await takeNext(role, empWorkType);
     for (let i = 0; i < 5 && (await prisma.user.findFirst({ where: { username: ci(ids.username) }, select: { id: true } })); i++) {
-      ids = await takeNext(role);
+      ids = await takeNext(role, empWorkType);
     }
     const customCode = await resolveCustomCode(b.employeeCode);
     if (customCode) {
