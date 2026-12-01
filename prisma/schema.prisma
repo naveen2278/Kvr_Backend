@@ -107,6 +107,7 @@ model Shop {
   dayTimings     Json?
   hasShifts      Boolean  @default(false)
   shiftType      String?  @default("DAY") // DAY, WEEK, MONTH
+  shiftSchedule  Json?
   applicableShiftIds String[] @default([])
   status         String   @default("ACTIVE")
   createdAt      DateTime @default(now())
