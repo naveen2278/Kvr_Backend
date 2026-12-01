@@ -449,3 +449,294 @@ export async function validateGPS(req: AuthRequest, res: Response) {
     return res.status(500).json({ success: false, message: error.message });
   }
 }
+
+/**
+ * Request Check-In Approval (Re-Check-In) when HR accidentally clicks Check-Out during duty hours
+ */
+export async function requestCheckInApproval(req: AuthRequest, res: Response) {
+  try {
+    const { attendanceId, reason } = req.body;
+    const userId = req.user?.id;
+    let employeeId = req.body.employeeId || req.user?.employeeId;
+
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    if (!reason || !String(reason).trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please provide a valid reason for the Check-In approval request',
+      });
+    }
+
+    if (!employeeId) {
+      const emp = await prisma.employee.findFirst({ where: { userId } });
+      employeeId = emp?.id;
+    }
+
+    // Find the target attendance record (either explicit attendanceId or today's checked-out record)
+    let attendance = attendanceId
+      ? await prisma.attendance.findUnique({
+          where: { id: String(attendanceId) },
+          include: { employee: true, shop: true, shift: true },
+        })
+      : null;
+
+    if (!attendance && employeeId) {
+      const now = new Date();
+      const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+      attendance = await prisma.attendance.findFirst({
+        where: {
+          employeeId: String(employeeId),
+          date: todayDateOnly,
+          checkOutTime: { not: null },
+        },
+        include: { employee: true, shop: true, shift: true },
+        orderBy: { checkOutTime: 'desc' },
+      });
+    }
+
+    if (!attendance) {
+      return res.status(404).json({
+        success: false,
+        message: 'No checked-out attendance record found for today',
+      });
+    }
+
+    if (!attendance.checkOutTime) {
+      return res.status(400).json({
+        success: false,
+        message: 'You are already checked in and on active duty',
+      });
+    }
+
+    // Prevent duplicate pending requests for the same attendance record
+    const existingPending = await prisma.checkInApprovalRequest.findFirst({
+      where: {
+        attendanceId: attendance.id,
+        status: 'PENDING',
+      },
+    });
+
+    if (existingPending) {
+      return res.status(400).json({
+        success: false,
+        message: 'A Check-In approval request is already pending Admin review',
+      });
+    }
+
+    const approvalRequest = await prisma.checkInApprovalRequest.create({
+      data: {
+        attendanceId: attendance.id,
+        employeeId: attendance.employeeId,
+        userId,
+        reason: String(reason).trim(),
+        status: 'PENDING',
+      },
+      include: {
+        employee: true,
+        attendance: { include: { shop: true, shift: true } },
+      },
+    });
+
+    // Notify all active Admins / Super Admins
+    const admins = await prisma.user.findMany({
+      where: {
+        status: { not: 'INACTIVE' },
+        role: { name: { in: ['SUPER_ADMIN', 'ADMIN'] } },
+      },
+      select: { id: true },
+    });
+
+    if (admins.length > 0) {
+      const requesterName = attendance.employee?.fullName || req.user?.name || 'HR Manager';
+      await Promise.all(
+        admins.map((admin) =>
+          prisma.notification.create({
+            data: {
+              userId: admin.id,
+              title: 'Check-In Approval Request',
+              message: `${requesterName} requested Re-Check-In approval after accidental check-out. Reason: "${String(reason).trim()}"`,
+              type: 'CHECKIN_APPROVAL',
+              isRead: false,
+            },
+          })
+        )
+      );
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: 'Check-In approval request submitted to Admin for review',
+      request: approvalRequest,
+    });
+  } catch (error: any) {
+    console.error('Request check-in approval error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * List Check-In Approval Requests (Admin sees all; HR/staff with ?mine=true sees their own)
+ */
+export async function getCheckInApprovalRequests(req: AuthRequest, res: Response) {
+  try {
+    const { status, mine } = req.query;
+    const where: any = {};
+
+    if (status) {
+      where.status = String(status);
+    }
+
+    if (mine === 'true' || (req.user?.role !== 'SUPER_ADMIN' && req.user?.role !== 'ADMIN')) {
+      where.userId = req.user?.id;
+    }
+
+    const requests = await prisma.checkInApprovalRequest.findMany({
+      where,
+      include: {
+        employee: true,
+        attendance: {
+          include: {
+            shop: true,
+            shift: true,
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+
+    return res.json({ success: true, requests });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Admin approves a Check-In Approval Request -> reopens today's duty session (clears accidental checkOutTime)
+ */
+export async function approveCheckInApproval(req: AuthRequest, res: Response) {
+  try {
+    const id = String(req.params.id);
+    const adminRemarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
+
+    const existing = await prisma.checkInApprovalRequest.findUnique({
+      where: { id },
+      include: { employee: true, attendance: true },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Check-In approval request not found' });
+    }
+
+    if (existing.status !== 'PENDING') {
+      return res.status(400).json({ success: false, message: `Request is already ${existing.status}` });
+    }
+
+    const updatedRequest = await prisma.checkInApprovalRequest.update({
+      where: { id },
+      data: {
+        status: 'APPROVED',
+        adminRemarks,
+        reviewedById: req.user?.id || null,
+        reviewedAt: new Date(),
+      },
+      include: {
+        employee: true,
+        attendance: { include: { shop: true, shift: true } },
+      },
+    });
+
+    // Reopen the attendance record so HR is back on active duty and can check out properly later
+    await prisma.attendance.update({
+      where: { id: existing.attendanceId },
+      data: {
+        checkOutTime: null,
+        checkOutLat: null,
+        checkOutLng: null,
+        checkOutAccuracy: null,
+        checkOutDistance: null,
+        workDurationMinutes: 0,
+        status: 'PRESENT',
+        remarks: `Re-Check-In approved by Admin (${existing.reason})`,
+      },
+    });
+
+    // Notify the requesting HR user
+    await prisma.notification.create({
+      data: {
+        userId: existing.userId,
+        title: 'Check-In Approval Granted',
+        message: `Admin approved your Re-Check-In request.${adminRemarks ? ` Remarks: ${adminRemarks}` : ''} Your duty session has been resumed.`,
+        type: 'CHECKIN_APPROVAL',
+        isRead: false,
+      },
+    });
+
+    return res.json({
+      success: true,
+      message: 'Check-In approval granted. Duty session resumed.',
+      request: updatedRequest,
+    });
+  } catch (error: any) {
+    console.error('Approve check-in request error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Admin rejects a Check-In Approval Request
+ */
+export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
+  try {
+    const id = String(req.params.id);
+    const adminRemarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
+
+    const existing = await prisma.checkInApprovalRequest.findUnique({
+      where: { id },
+    });
+
+    if (!existing) {
+      return res.status(404).json({ success: false, message: 'Check-In approval request not found' });
+    }
+
+    if (existing.status !== 'PENDING') {
+      return res.status(400).json({ success: false, message: `Request is already ${existing.status}` });
+    }
+
+    const updatedRequest = await prisma.checkInApprovalRequest.update({
+      where: { id },
+      data: {
+        status: 'REJECTED',
+        adminRemarks,
+        reviewedById: req.user?.id || null,
+        reviewedAt: new Date(),
+      },
+      include: {
+        employee: true,
+        attendance: { include: { shop: true, shift: true } },
+      },
+    });
+
+    await prisma.notification.create({
+      data: {
+        userId: existing.userId,
+        title: 'Check-In Approval Rejected',
+        message: `Admin rejected your Re-Check-In request.${adminRemarks ? ` Reason: ${adminRemarks}` : ''}`,
+        type: 'CHECKIN_APPROVAL',
+        isRead: false,
+      },
+    });
+
+    return res.json({
+      success: true,
+      message: 'Check-In approval request rejected.',
+      request: updatedRequest,
+    });
+  } catch (error: any) {
+    console.error('Reject check-in request error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}

@@ -72,6 +72,15 @@ export async function sendNotification(req: AuthRequest, res: Response) {
         select: { id: true },
       });
       recipientUserIds = users.map((u) => u.id);
+    } else if (target === 'ADMIN' || (target === 'GROUP' && groupType === 'ADMIN')) {
+      const admins = await prisma.user.findMany({
+        where: {
+          status: { not: 'INACTIVE' },
+          role: { name: { in: ['SUPER_ADMIN', 'ADMIN'] } },
+        },
+        select: { id: true },
+      });
+      recipientUserIds = admins.map((u) => u.id);
     } else if (target === 'SHOP' || (target === 'GROUP' && groupType === 'SHOP')) {
       const targetShopId = String(shopId || '');
       if (!targetShopId) {

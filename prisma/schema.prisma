@@ -178,8 +178,9 @@ model Employee {
   leaveRequests    LeaveRequest[]
   leaveBalances    LeaveBalance[]
   tempReplacements TemporaryAssignment[]    @relation("AssignedTemp")
-  tempReplacedFor  TemporaryAssignment[]    @relation("OriginalEmployee")
-  marketingVisits  MarketingVisit[]
+  tempReplacedFor         TemporaryAssignment[]    @relation("OriginalEmployee")
+  marketingVisits         MarketingVisit[]
+  checkInApprovalRequests CheckInApprovalRequest[]
 }
 
 model Supervisor {
@@ -306,13 +307,34 @@ model Attendance {
   createdAt           DateTime  @default(now())
   updatedAt           DateTime  @updatedAt
 
-  employee  Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  shop      Shop                 @relation(fields: [shopId], references: [id], onDelete: Cascade)
-  shift     Shift                @relation(fields: [shiftId], references: [id], onDelete: Cascade)
-  locations AttendanceLocation[]
+  employee                Employee                 @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  shop                    Shop                     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  shift                   Shift                    @relation(fields: [shiftId], references: [id], onDelete: Cascade)
+  locations               AttendanceLocation[]
+  checkInApprovalRequests CheckInApprovalRequest[]
 
   @@unique([employeeId, date, shiftId])
   @@index([date, status])
+}
+
+model CheckInApprovalRequest {
+  id           String    @id @default(auto()) @map("_id") @db.ObjectId
+  attendanceId String    @db.ObjectId
+  employeeId   String    @db.ObjectId
+  userId       String    @db.ObjectId
+  reason       String
+  status       String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  adminRemarks String?
+  reviewedById String?   @db.ObjectId
+  reviewedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  attendance Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+  employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@index([employeeId, status])
 }
 
 model AttendanceLocation {
