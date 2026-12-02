@@ -13,7 +13,7 @@ const router = Router();
 router.use(authenticateToken);
 router.get('/', getShops);
 router.get('/:id', getShopById);
-router.post('/', requireRole(['SUPER_ADMIN', 'HR']), createShop);
+router.post('/', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), createShop);
 router.put('/:id', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), updateShop);
 router.delete('/:id', requireRole(['SUPER_ADMIN']), deleteShop);
 

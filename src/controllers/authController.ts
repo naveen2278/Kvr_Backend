@@ -65,11 +65,13 @@ export async function login(req: AuthRequest, res: Response) {
       });
     }
 
-    // Update last login
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLoginAt: new Date() },
-    });
+    // Update last login and write audit log in the background so login responds immediately
+    void prisma.user
+      .update({
+        where: { id: user.id },
+        data: { lastLoginAt: new Date() },
+      })
+      .catch(() => {});
 
     const token = jwt.sign(
       {
@@ -81,7 +83,9 @@ export async function login(req: AuthRequest, res: Response) {
       { expiresIn: '7d' }
     );
 
-    await createAuditLog(user.id, 'USER_LOGIN', 'User', String(user.id), `Logged in as ${user.role.name}`, req);
+    void createAuditLog(user.id, 'USER_LOGIN', 'User', String(user.id), `Logged in as ${user.role.name}`, req).catch(
+      () => {}
+    );
 
     return res.json({
       success: true,
@@ -94,6 +98,7 @@ export async function login(req: AuthRequest, res: Response) {
         mustChangePassword: user.mustChangePassword,
         name: user.name,
         phone: user.phone,
+        avatarUrl: user.avatarUrl || user.employee?.profilePhoto || null,
         district: user.district,
         state: user.state,
         country: user.country,
@@ -166,6 +171,7 @@ export async function getMe(req: AuthRequest, res: Response) {
         mustChangePassword: user.mustChangePassword,
         name: user.name,
         phone: user.phone,
+        avatarUrl: user.avatarUrl || user.employee?.profilePhoto || null,
         district: user.district,
         state: user.state,
         country: user.country,
@@ -240,6 +246,57 @@ export async function changePassword(req: AuthRequest, res: Response) {
     });
     await createAuditLog(user.id, 'CHANGE_PASSWORD', 'User', user.id, 'User changed their password', req);
     return res.json({ success: true, message: 'Password updated successfully' });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Authenticated profile photo update (stores compressed base64 data URI or URL on User & Employee).
+ */
+export async function updateProfilePhoto(req: AuthRequest, res: Response) {
+  try {
+    if (!req.user) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+    const { avatarUrl } = req.body;
+    let cleanUrl: string | null = null;
+    if (avatarUrl !== null && avatarUrl !== undefined && String(avatarUrl).trim() !== '') {
+      const strVal = String(avatarUrl).trim();
+      if (strVal.length > 3 * 1024 * 1024) {
+        return res.status(400).json({ success: false, message: 'Image is too large. Please pick a smaller photo.' });
+      }
+      if (!strVal.startsWith('data:image/') && !strVal.startsWith('http://') && !strVal.startsWith('https://')) {
+        return res.status(400).json({ success: false, message: 'Invalid image format' });
+      }
+      cleanUrl = strVal;
+    }
+
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { avatarUrl: cleanUrl },
+    });
+
+    // Also keep linked Employee.profilePhoto in sync if it exists
+    await prisma.employee.updateMany({
+      where: { userId: req.user.id },
+      data: { profilePhoto: cleanUrl },
+    });
+
+    await createAuditLog(
+      req.user.id,
+      'UPDATE_PROFILE_PHOTO',
+      'User',
+      req.user.id,
+      cleanUrl ? 'Updated profile photo' : 'Removed profile photo',
+      req
+    );
+
+    return res.json({
+      success: true,
+      message: cleanUrl ? 'Profile photo updated successfully' : 'Profile photo removed',
+      avatarUrl: cleanUrl,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }

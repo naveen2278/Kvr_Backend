@@ -64,9 +64,35 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       return res.status(400).json({ success: false, message: 'Title and message are required' });
     }
 
+    // Supervisors can only send messages to HR, Employee Groups, or Individual Employees
+    if (req.user?.role === 'SUPERVISOR') {
+      const allowedTargets = ['HR', 'GROUP', 'INDIVIDUAL', 'SHOP'];
+      if (!allowedTargets.includes(target)) {
+        return res.status(403).json({
+          success: false,
+          message: 'Supervisors can only send messages to HR or Employees',
+        });
+      }
+      if (target === 'GROUP' && (groupType === 'ADMIN' || groupType === 'SUPERVISORS')) {
+        return res.status(403).json({
+          success: false,
+          message: 'Supervisors can only send group messages to Employees',
+        });
+      }
+    }
+
     let recipientUserIds: string[] = [];
 
-    if (target === 'ALL') {
+    if (target === 'HR') {
+      const hrUsers = await prisma.user.findMany({
+        where: {
+          status: { not: 'INACTIVE' },
+          role: { name: 'HR' },
+        },
+        select: { id: true },
+      });
+      recipientUserIds = hrUsers.map((u) => u.id);
+    } else if (target === 'ALL') {
       const users = await prisma.user.findMany({
         where: { status: { not: 'INACTIVE' } },
         select: { id: true },
@@ -106,7 +132,13 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       supShops.forEach((s) => { if (s.supervisor?.userId) ids.add(s.supervisor.userId); });
       recipientUserIds = Array.from(ids);
     } else if (target === 'GROUP') {
-      if (groupType === 'SUPERVISORS') {
+      if (groupType === 'ALL_EMPLOYEES') {
+        const emps = await prisma.employee.findMany({
+          where: { employmentStatus: { not: 'TERMINATED' } },
+          select: { userId: true },
+        });
+        recipientUserIds = emps.map((e) => e.userId).filter(Boolean) as string[];
+      } else if (groupType === 'SUPERVISORS') {
         const sups = await prisma.supervisor.findMany({
           select: { userId: true },
         });
