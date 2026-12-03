@@ -271,6 +271,7 @@ function toDto(u: any) {
     username: u.username,
     email: u.email,
     phone: u.phone,
+    avatarUrl: u.avatarUrl || u.employee?.profilePhoto || null,
     role: roleName,
     roleLabel: roleName === 'HR' ? 'HR' : roleName === 'SUPERVISOR' ? 'Supervisor' : 'Employee',
     country: u.country,

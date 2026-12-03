@@ -26,6 +26,7 @@ export async function getSupervisors(req: AuthRequest, res: Response) {
             status: true,
             district: true,
             state: true,
+            avatarUrl: true,
           },
         },
         assignedShops: {
@@ -50,6 +51,8 @@ export async function getSupervisors(req: AuthRequest, res: Response) {
             employeeCode: true,
             designation: true,
             employeeType: true,
+            profilePhoto: true,
+            user: { select: { avatarUrl: true } },
           },
         },
       },
@@ -63,10 +66,15 @@ export async function getSupervisors(req: AuthRequest, res: Response) {
       phone: s.phone,
       department: s.department || 'Retail & Field Operations',
       status: s.status,
+      avatarUrl: s.user?.avatarUrl || null,
       user: s.user,
       assignedShops: (s.assignedShops || []).map((as: any) => as.shop),
       employeesCount: (s.employees || []).length,
-      employees: s.employees || [],
+      employees: (s.employees || []).map((e: any) => ({
+        ...e,
+        profilePhoto: e.user?.avatarUrl || e.profilePhoto || null,
+        avatarUrl: e.user?.avatarUrl || e.profilePhoto || null,
+      })),
       createdAt: s.createdAt,
     }));
 

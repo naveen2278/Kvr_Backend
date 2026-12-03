@@ -62,11 +62,11 @@ export async function getEmployees(req: AuthRequest, res: Response) {
     const employees = await prisma.employee.findMany({
       where,
       include: {
-        user: { select: { id: true, username: true, role: { select: { name: true, displayName: true } } } },
+        user: { select: { id: true, username: true, avatarUrl: true, role: { select: { name: true, displayName: true } } } },
         shopAssignments: { include: { shop: true } },
         employeeShifts: { include: { shift: true } },
         supervisor: true,
-        hrUser: { select: { id: true, name: true, username: true } },
+        hrUser: { select: { id: true, name: true, username: true, avatarUrl: true } },
         leaveBalances: { include: { leaveType: true } },
         leaveRequests: {
           where: { status: { in: ['PENDING', 'APPROVED'] } },
@@ -92,7 +92,16 @@ export async function getEmployees(req: AuthRequest, res: Response) {
       orderBy: { id: 'desc' },
     });
 
-    return res.json({ success: true, count: employees.length, employees });
+    const enriched = employees.map((emp: any) => {
+      const resolvedPhoto = emp.user?.avatarUrl || emp.profilePhoto || null;
+      return {
+        ...emp,
+        profilePhoto: resolvedPhoto,
+        avatarUrl: resolvedPhoto,
+      };
+    });
+
+    return res.json({ success: true, count: enriched.length, employees: enriched });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -108,11 +117,11 @@ export async function getEmployeeById(req: AuthRequest, res: Response) {
     const employee = await prisma.employee.findUnique({
       where: { id },
       include: {
-        user: { select: { id: true, email: true, username: true, name: true, phone: true, status: true } },
+        user: { select: { id: true, email: true, username: true, name: true, phone: true, status: true, avatarUrl: true } },
         shopAssignments: { include: { shop: true } },
         employeeShifts: { include: { shift: true } },
         supervisor: true,
-        hrUser: { select: { id: true, name: true, username: true } },
+        hrUser: { select: { id: true, name: true, username: true, avatarUrl: true } },
         leaveBalances: { include: { leaveType: true } },
         attendances: {
           take: 30,

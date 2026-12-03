@@ -25,6 +25,7 @@ export async function getLeaveRequests(req: AuthRequest, res: Response) {
       include: {
         employee: {
           include: {
+            user: { select: { avatarUrl: true } },
             shopAssignments: { include: { shop: true } },
             employeeShifts: { include: { shift: true } },
           },

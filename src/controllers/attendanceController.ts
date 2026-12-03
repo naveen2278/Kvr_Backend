@@ -24,7 +24,7 @@ export async function getAttendance(req: AuthRequest, res: Response) {
     const records = await prisma.attendance.findMany({
       where,
       include: {
-        employee: true,
+        employee: { include: { user: { select: { avatarUrl: true } } } },
         shop: true,
         shift: true,
         locations: true,
@@ -596,7 +596,7 @@ export async function getCheckInApprovalRequests(req: AuthRequest, res: Response
     const requests = await prisma.checkInApprovalRequest.findMany({
       where,
       include: {
-        employee: true,
+        employee: { include: { user: { select: { avatarUrl: true } } } },
         attendance: {
           include: {
             shop: true,
