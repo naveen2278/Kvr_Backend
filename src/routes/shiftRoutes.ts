@@ -11,8 +11,8 @@ const router = Router();
 
 router.use(authenticateToken);
 router.get('/', getShifts);
-router.post('/', requireRole(['SUPER_ADMIN', 'HR']), createShift);
-router.put('/:id', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), updateShift);
+router.post('/', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER']), createShift);
+router.put('/:id', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']), updateShift);
 router.delete('/:id', requireRole(['SUPER_ADMIN']), deleteShift);
 
 export default router;

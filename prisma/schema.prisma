@@ -58,16 +58,22 @@ model User {
   pinCode            String?
   mustChangePassword Boolean  @default(false)
   createdById        String?  @db.ObjectId
+  hrUserId           String?  @db.ObjectId
+  hrUser             User?    @relation("HrManagers", fields: [hrUserId], references: [id], onDelete: NoAction, onUpdate: NoAction)
   lastLoginAt  DateTime?
   createdAt    DateTime  @default(now())
   updatedAt    DateTime  @updatedAt
 
-  employee      Employee?
-  supervisor    Supervisor?
-  hrSupervisors Supervisor[] @relation("HrSupervisors")
-  hrEmployees   Employee[]   @relation("HrEmployees")
-  auditLogs     AuditLog[]
-  notifications Notification[]
+  employee           Employee?
+  supervisor         Supervisor?
+  managedManagers    User[]        @relation("HrManagers")
+  managerShops       ManagerShop[]
+  managerSupervisors Supervisor[]  @relation("ManagerSupervisors")
+  managerEmployees   Employee[]    @relation("ManagerEmployees")
+  hrSupervisors      Supervisor[]  @relation("HrSupervisors")
+  hrEmployees        Employee[]    @relation("HrEmployees")
+  auditLogs          AuditLog[]
+  notifications      Notification[]
 }
 
 model Vendor {
@@ -114,6 +120,7 @@ model Shop {
   updatedAt      DateTime @updatedAt
 
   employeeShopAssignments EmployeeShopAssignment[]
+  managerShops            ManagerShop[]
   supervisorShops         SupervisorShop[]
   attendances             Attendance[]
   attendanceLocations     AttendanceLocation[]
@@ -161,6 +168,8 @@ model Employee {
   currentShopId    String? @db.ObjectId
   supervisorId     String? @db.ObjectId
   supervisor       Supervisor? @relation(fields: [supervisorId], references: [id], onDelete: SetNull)
+  managerUserId    String? @db.ObjectId
+  managerUser      User? @relation("ManagerEmployees", fields: [managerUserId], references: [id], onDelete: SetNull)
   hrUserId         String? @db.ObjectId
   hrUser           User? @relation("HrEmployees", fields: [hrUserId], references: [id], onDelete: SetNull)
   assignmentType   String? // SHOP, MARKETING
@@ -190,6 +199,8 @@ model Supervisor {
   user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   hrUserId       String?  @db.ObjectId
   hrUser         User?    @relation("HrSupervisors", fields: [hrUserId], references: [id], onDelete: SetNull)
+  managerUserId  String?  @db.ObjectId
+  managerUser    User?    @relation("ManagerSupervisors", fields: [managerUserId], references: [id], onDelete: SetNull)
   fullName       String
   phone          String
   department     String?
@@ -201,6 +212,17 @@ model Supervisor {
   employees       Employee[]
   approvedLeaves  LeaveRequest[]
   weeklySchedules WeeklySchedule[]
+}
+
+model ManagerShop {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  managerId  String   @db.ObjectId
+  shopId     String   @db.ObjectId
+  manager    User     @relation(fields: [managerId], references: [id], onDelete: Cascade)
+  shop       Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  assignedAt DateTime @default(now())
+
+  @@unique([managerId, shopId])
 }
 
 model SupervisorShop {

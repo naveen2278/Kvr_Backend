@@ -5,16 +5,18 @@ import prisma from '../config/db';
  * A Counter document is bumped atomically; its floor is re-derived from existing
  * records so seeded / legacy rows are never reused.
  */
-export type SeqKind = 'HR' | 'SUPERVISOR' | 'EMPLOYEE';
+export type SeqKind = 'HR' | 'MANAGER' | 'SUPERVISOR' | 'EMPLOYEE';
 
 export const USERNAME_PREFIX: Record<SeqKind, string> = {
   HR: 'kvrbhr',
+  MANAGER: 'kvrbm',
   SUPERVISOR: 'kvrbsp',
   EMPLOYEE: 'kvrb',
 };
 
 export const DEFAULT_PASSWORD: Record<SeqKind, string> = {
   HR: 'kvrbhr123',
+  MANAGER: 'kvrbm123',
   SUPERVISOR: 'kvrbsp123',
   EMPLOYEE: 'kvrbe123',
 };
@@ -69,6 +71,13 @@ async function floorFor(kind: SeqKind, workType?: string | null): Promise<number
     const sups = await prisma.supervisor.findMany({ select: { supervisorCode: true } });
     max = Math.max(max, maxOf(sups.map((s) => s.supervisorCode), /^SUP(\d+)$/));
   }
+  if (kind === 'MANAGER') {
+    const mgrEmps = await prisma.employee.findMany({
+      where: { employeeCode: { startsWith: 'MGR' } },
+      select: { employeeCode: true },
+    });
+    max = Math.max(max, maxOf(mgrEmps.map((e) => e.employeeCode), /^MGR(\d+)$/));
+  }
   return max;
 }
 
@@ -77,6 +86,7 @@ export interface Allocated {
   username: string;
   employeeCode?: string;
   supervisorCode?: string;
+  managerCode?: string;
 }
 
 function build(kind: SeqKind, seq: number, workType?: string | null): Allocated {
@@ -87,6 +97,9 @@ function build(kind: SeqKind, seq: number, workType?: string | null): Allocated 
   }
   if (kind === 'SUPERVISOR') {
     return { seq, supervisorCode: `SUP${pad(seq)}`, username: `${USERNAME_PREFIX.SUPERVISOR}${pad(seq)}` };
+  }
+  if (kind === 'MANAGER') {
+    return { seq, managerCode: `MGR${pad(seq)}`, employeeCode: `MGR${pad(seq)}`, username: `${USERNAME_PREFIX.MANAGER}${pad(seq)}` };
   }
   return { seq, username: `${USERNAME_PREFIX.HR}${pad(seq)}` };
 }

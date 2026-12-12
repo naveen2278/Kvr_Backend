@@ -10,7 +10,7 @@ import { DEFAULT_PASSWORD, SeqKind, peekNext, takeNext } from '../utils/sequence
  * their HR -> Supervisor -> Employee reporting links.
  */
 
-const MANAGED_ROLES = ['HR', 'SUPERVISOR', 'EMPLOYEE', 'MARKETING_EXECUTIVE'];
+const MANAGED_ROLES = ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE', 'MARKETING_EXECUTIVE'];
 const NAME_RX = /^[A-Za-z][A-Za-z .'-]{0,49}$/;
 const EMAIL_RX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const GMAIL_RX = /^[a-zA-Z0-9._%+-]+@gmail\.com$/i;
@@ -156,6 +156,13 @@ async function findActiveHr(id: string) {
   return hr;
 }
 
+async function findActiveManager(id: string) {
+  const mgr = id ? await prisma.user.findUnique({ where: { id }, include: { role: true } }) : null;
+  if (!mgr || mgr.role.name !== 'MANAGER') throw new ApiError(400, 'Select a valid Manager', 'managerUserId');
+  if (mgr.status !== 'ACTIVE') throw new ApiError(400, 'The selected Manager account is not active', 'managerUserId');
+  return mgr;
+}
+
 async function findActiveShop(id: string, field = 'shopId') {
   const shop = id ? await prisma.shop.findUnique({ where: { id } }) : null;
   if (!shop) throw new ApiError(400, 'Select a valid shop', field);
@@ -163,10 +170,16 @@ async function findActiveShop(id: string, field = 'shopId') {
   return shop;
 }
 
-/** Supervisors under an HR, optionally narrowed to a shop or to a district. */
-async function eligibleSupervisors(opts: { hrUserId: string; shopId?: string; district?: string }) {
+/** Supervisors under an HR (or Manager), optionally narrowed to a shop or to a district. */
+async function eligibleSupervisors(opts: { hrUserId?: string; managerUserId?: string; shopId?: string; district?: string }) {
+  const where: any = { status: 'ACTIVE', user: { status: 'ACTIVE' } };
+  if (opts.managerUserId) {
+    where.managerUserId = opts.managerUserId;
+  } else if (opts.hrUserId) {
+    where.hrUserId = opts.hrUserId;
+  }
   const sups = await prisma.supervisor.findMany({
-    where: { hrUserId: opts.hrUserId, status: 'ACTIVE', user: { status: 'ACTIVE' } },
+    where,
     include: { user: { select: { username: true } }, assignedShops: { include: { shop: true } } },
     orderBy: { fullName: 'asc' },
   });
@@ -183,6 +196,7 @@ async function eligibleSupervisors(opts: { hrUserId: string; shopId?: string; di
 interface EmployeeAssignment {
   type: 'SHOP' | 'MARKETING';
   hrUserId: string;
+  managerUserId: string | null;
   supervisorId: string;
   shopId: string | null;
   district: string;
@@ -196,16 +210,18 @@ async function resolveEmployeeAssignment(b: any): Promise<EmployeeAssignment> {
     throw new ApiError(400, 'Select Shop or Marketing', 'assignmentType');
   }
   const hr = await findActiveHr(str(b.hrUserId));
+  const managerUserId = str(b.managerUserId) || undefined;
   const supervisorId = str(b.supervisorId);
   if (!supervisorId) throw new ApiError(400, 'Select a supervisor', 'supervisorId');
 
   if (type === 'SHOP') {
     const shop = await findActiveShop(str(b.shopId));
-    const ok = (await eligibleSupervisors({ hrUserId: hr.id, shopId: shop.id })).find((s) => s.id === supervisorId);
+    const ok = (await eligibleSupervisors({ hrUserId: hr.id, managerUserId, shopId: shop.id })).find((s) => s.id === supervisorId);
     if (!ok) throw new ApiError(400, 'This supervisor is not assigned to the selected HR and shop', 'supervisorId');
     return {
       type,
       hrUserId: hr.id,
+      managerUserId: ok.managerUserId || managerUserId || null,
       supervisorId,
       shopId: shop.id,
       district: shop.district || '',
@@ -231,11 +247,12 @@ async function resolveEmployeeAssignment(b: any): Promise<EmployeeAssignment> {
     }
     shopId = shop.id;
   }
-  const ok = (await eligibleSupervisors({ hrUserId: hr.id, shopId: undefined, district })).find((s) => s.id === supervisorId);
+  const ok = (await eligibleSupervisors({ hrUserId: hr.id, managerUserId, shopId: undefined, district })).find((s) => s.id === supervisorId);
   if (!ok) throw new ApiError(400, 'This supervisor is not assigned to the selected HR in this district', 'supervisorId');
   return {
     type,
     hrUserId: hr.id,
+    managerUserId: ok.managerUserId || managerUserId || null,
     supervisorId,
     shopId,
     district: loc.district,
@@ -248,12 +265,19 @@ async function resolveEmployeeAssignment(b: any): Promise<EmployeeAssignment> {
 
 const USER_INCLUDE = {
   role: true,
+  hrUser: { select: { id: true, name: true, username: true } },
+  managerShops: { include: { shop: true } },
   supervisor: {
-    include: { hrUser: { select: { id: true, name: true, username: true } }, assignedShops: { include: { shop: true } } },
+    include: {
+      hrUser: { select: { id: true, name: true, username: true } },
+      managerUser: { select: { id: true, name: true, username: true } },
+      assignedShops: { include: { shop: true } },
+    },
   },
   employee: {
     include: {
       hrUser: { select: { id: true, name: true, username: true } },
+      managerUser: { select: { id: true, name: true, username: true } },
       supervisor: { select: { id: true, fullName: true, supervisorCode: true } },
       marketingLocation: true,
       shopAssignments: { include: { shop: true } },
@@ -273,7 +297,7 @@ function toDto(u: any) {
     phone: u.phone,
     avatarUrl: u.avatarUrl || u.employee?.profilePhoto || null,
     role: roleName,
-    roleLabel: roleName === 'HR' ? 'HR' : roleName === 'SUPERVISOR' ? 'Supervisor' : 'Employee',
+    roleLabel: roleName === 'HR' ? 'HR' : roleName === 'MANAGER' ? 'Manager' : roleName === 'SUPERVISOR' ? 'Supervisor' : 'Employee',
     country: u.country,
     state: u.state,
     district: u.district,
@@ -283,6 +307,7 @@ function toDto(u: any) {
     createdAt: u.createdAt,
     lastLoginAt: u.lastLoginAt,
     assignedHr: null,
+    assignedManager: null,
     shops: [] as any[],
     employeeCode: null,
     assignmentType: null,
@@ -291,8 +316,16 @@ function toDto(u: any) {
     assignmentDistrict: null,
     assignmentPinCode: null,
   };
-  if (roleName === 'SUPERVISOR' && u.supervisor) {
+  if (roleName === 'MANAGER') {
+    base.assignedHr = u.hrUser || null;
+    base.shops = (u.managerShops || []).map((a: any) => a.shop).filter(Boolean);
+    if (u.employee) {
+      base.employeeId = u.employee.id;
+      base.employeeCode = u.employee.employeeCode;
+    }
+  } else if (roleName === 'SUPERVISOR' && u.supervisor) {
     base.assignedHr = u.supervisor.hrUser;
+    base.assignedManager = u.supervisor.managerUser || null;
     base.shops = (u.supervisor.assignedShops || []).map((a: any) => a.shop).filter(Boolean);
     base.supervisorId = u.supervisor.id;
     base.supervisorCode = u.supervisor.supervisorCode;
@@ -312,6 +345,7 @@ function toDto(u: any) {
     base.employeeCode = e.employeeCode;
     base.assignmentType = e.assignmentType || (e.employeeType === 'MARKETING_EXECUTIVE' ? 'MARKETING' : 'SHOP');
     base.assignedHr = e.hrUser;
+    base.assignedManager = e.managerUser || null;
     base.supervisor = e.supervisor;
     base.shops = (e.shopAssignments || []).map((a: any) => a.shop).filter(Boolean);
     base.marketingLocation = e.marketingLocation;
@@ -333,15 +367,16 @@ export async function getSummary(_req: AuthRequest, res: Response) {
   try {
     const count = (roles: string[], status?: string) =>
       prisma.user.count({ where: { role: { name: { in: roles } }, ...(status ? { status } : {}) } });
-    const [total, hr, supervisors, employees, active, inactive] = await Promise.all([
+    const [total, hr, managers, supervisors, employees, active, inactive] = await Promise.all([
       count(MANAGED_ROLES),
       count(['HR']),
+      count(['MANAGER']),
       count(['SUPERVISOR']),
       count(['EMPLOYEE', 'MARKETING_EXECUTIVE']),
       count(MANAGED_ROLES, 'ACTIVE'),
       count(MANAGED_ROLES, 'INACTIVE'),
     ]);
-    return res.json({ success: true, summary: { total, hr, supervisors, employees, active, inactive } });
+    return res.json({ success: true, summary: { total, hr, managers, supervisors, employees, active, inactive } });
   } catch (e) {
     return sendError(res, e);
   }
@@ -354,13 +389,25 @@ export async function listUsers(req: AuthRequest, res: Response) {
     const limit = Math.min(100, Math.max(1, parseInt(String(req.query.limit || '10'), 10) || 10));
 
     const roleNames =
-      role === 'HR' ? ['HR'] : role === 'SUPERVISOR' ? ['SUPERVISOR'] : role === 'EMPLOYEE' ? ['EMPLOYEE', 'MARKETING_EXECUTIVE'] : MANAGED_ROLES;
+      role === 'HR'
+        ? ['HR']
+        : role === 'MANAGER'
+          ? ['MANAGER']
+          : role === 'SUPERVISOR'
+            ? ['SUPERVISOR']
+            : role === 'EMPLOYEE'
+              ? ['EMPLOYEE', 'MARKETING_EXECUTIVE']
+              : MANAGED_ROLES;
     const and: any[] = [{ role: { name: { in: roleNames } } }];
     if (status === 'ACTIVE' || status === 'INACTIVE') and.push({ status });
     if (district) and.push({ district: ci(district) });
     if (shopId) {
       and.push({
-        OR: [{ supervisor: { assignedShops: { some: { shopId } } } }, { employee: { shopAssignments: { some: { shopId } } } }],
+        OR: [
+          { managerShops: { some: { shopId } } },
+          { supervisor: { assignedShops: { some: { shopId } } } },
+          { employee: { shopAssignments: { some: { shopId } } } },
+        ],
       });
     }
     if (search) {
@@ -401,12 +448,28 @@ export async function getUser(req: AuthRequest, res: Response) {
     const user = await loadManagedUser(String(req.params.id));
     const dto: any = toDto(user);
     if (user.role.name === 'HR') {
+      const [mgrs, sups] = await Promise.all([
+        prisma.user.findMany({
+          where: { hrUserId: user.id, role: { name: 'MANAGER' } },
+          include: { managerShops: { include: { shop: true } } },
+        }),
+        prisma.supervisor.findMany({
+          where: { hrUserId: user.id },
+          include: { assignedShops: { include: { shop: true } } },
+        }),
+      ]);
+      dto.team = [
+        ...mgrs.map((m) => ({ id: m.id, name: m.name, code: m.username, status: m.status, shops: m.managerShops.map((a) => a.shop.name) })),
+        ...sups.map((s) => ({ id: s.id, name: s.fullName, code: s.supervisorCode, status: s.status, shops: s.assignedShops.map((a) => a.shop.name) })),
+      ];
+      dto.employeeCount = await prisma.employee.count({ where: { hrUserId: user.id } });
+    } else if (user.role.name === 'MANAGER') {
       const sups = await prisma.supervisor.findMany({
-        where: { hrUserId: user.id },
+        where: { managerUserId: user.id },
         include: { assignedShops: { include: { shop: true } } },
       });
       dto.team = sups.map((s) => ({ id: s.id, name: s.fullName, code: s.supervisorCode, status: s.status, shops: s.assignedShops.map((a) => a.shop.name) }));
-      dto.employeeCount = await prisma.employee.count({ where: { hrUserId: user.id } });
+      dto.employeeCount = await prisma.employee.count({ where: { managerUserId: user.id } });
     } else if (user.supervisor) {
       const emps = await prisma.employee.findMany({ where: { supervisorId: user.supervisor.id }, select: { id: true, fullName: true, employeeCode: true, employmentStatus: true } });
       dto.team = emps.map((e) => ({ id: e.id, name: e.fullName, code: e.employeeCode, status: e.employmentStatus }));
@@ -419,8 +482,13 @@ export async function getUser(req: AuthRequest, res: Response) {
 
 export async function getOptions(_req: AuthRequest, res: Response) {
   try {
-    const [hrs, shops, locations] = await Promise.all([
+    const [hrs, managers, shops, locations] = await Promise.all([
       prisma.user.findMany({ where: { role: { name: 'HR' }, status: 'ACTIVE' }, orderBy: { name: 'asc' } }),
+      prisma.user.findMany({
+        where: { role: { name: 'MANAGER' }, status: 'ACTIVE' },
+        include: { managerShops: { include: { shop: { select: { id: true, name: true, shopCode: true } } } } },
+        orderBy: { name: 'asc' },
+      }),
       prisma.shop.findMany({ where: { status: 'ACTIVE' }, orderBy: { shopCode: 'asc' } }),
       prisma.marketingLocation.findMany({ where: { status: 'ACTIVE' }, orderBy: { name: 'asc' } }),
     ]);
@@ -430,6 +498,14 @@ export async function getOptions(_req: AuthRequest, res: Response) {
     return res.json({
       success: true,
       hrs: hrs.map((h) => ({ id: h.id, name: h.name, username: h.username, district: h.district })),
+      managers: managers.map((m) => ({
+        id: m.id,
+        name: m.name,
+        username: m.username,
+        hrUserId: m.hrUserId,
+        district: m.district,
+        shops: m.managerShops.map((ms) => ms.shop),
+      })),
       shops: shops.map((s) => ({
         id: s.id,
         shopCode: s.shopCode,
@@ -451,9 +527,11 @@ export async function getOptions(_req: AuthRequest, res: Response) {
 export async function getSupervisorOptions(req: AuthRequest, res: Response) {
   try {
     const hrUserId = str(req.query.hrUserId);
-    if (!hrUserId) return res.json({ success: true, supervisors: [] });
+    const managerUserId = str(req.query.managerUserId);
+    if (!hrUserId && !managerUserId) return res.json({ success: true, supervisors: [] });
     const sups = await eligibleSupervisors({
-      hrUserId,
+      hrUserId: hrUserId || undefined,
+      managerUserId: managerUserId || undefined,
       shopId: str(req.query.shopId) || undefined,
       district: str(req.query.district) || undefined,
     });
@@ -464,6 +542,7 @@ export async function getSupervisorOptions(req: AuthRequest, res: Response) {
         name: s.fullName,
         code: s.supervisorCode,
         username: s.user.username,
+        managerUserId: s.managerUserId || null,
         shops: s.assignedShops.map((a) => ({ id: a.shopId, name: a.shop.name, district: a.shop.district })),
       })),
     });
@@ -475,12 +554,23 @@ export async function getSupervisorOptions(req: AuthRequest, res: Response) {
 export async function previewCredentials(req: AuthRequest, res: Response) {
   try {
     const role = str(req.query.role).toUpperCase() as SeqKind;
-    if (!['HR', 'SUPERVISOR', 'EMPLOYEE'].includes(role)) throw new ApiError(400, 'Invalid role', 'role');
+    if (!['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(role)) throw new ApiError(400, 'Invalid role', 'role');
     const workType = str(req.query.workType || req.query.assignmentType).toUpperCase();
     const next = await peekNext(role, role === 'EMPLOYEE' ? workType : undefined);
     return res.json({
       success: true,
-      credentials: { username: next.username, password: DEFAULT_PASSWORD[role], employeeCode: role === 'HR' ? `HR-${next.username.toUpperCase()}` : role === 'SUPERVISOR' ? next.supervisorCode : next.employeeCode },
+      credentials: {
+        username: next.username,
+        password: DEFAULT_PASSWORD[role],
+        employeeCode:
+          role === 'HR'
+            ? `HR-${next.username.toUpperCase()}`
+            : role === 'MANAGER'
+              ? next.managerCode
+              : role === 'SUPERVISOR'
+                ? next.supervisorCode
+                : next.employeeCode,
+      },
     });
   } catch (e) {
     return sendError(res, e);
@@ -506,17 +596,40 @@ export async function createUser(req: AuthRequest, res: Response) {
   try {
     const b = req.body || {};
     const role = str(b.role).toUpperCase() as SeqKind;
-    if (!['HR', 'SUPERVISOR', 'EMPLOYEE'].includes(role)) {
-      throw new ApiError(400, 'Role must be HR, Supervisor or Employee', 'role');
+    if (!['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'].includes(role)) {
+      throw new ApiError(400, 'Role must be HR, Manager, Supervisor or Employee', 'role');
     }
     const profile = validateProfile(b);
     await assertUnique(profile);
     const password = resolvePassword(role, b);
 
-    let supervisorAssign: { hrUserId: string; shopIds: string[] } | null = null;
+    let managerAssign: { hrUserId: string; shopIds: string[] } | null = null;
+    let supervisorAssign: { hrUserId: string; managerUserId: string | null; shopIds: string[] } | null = null;
     let employeeAssign: EmployeeAssignment | null = null;
-    if (role === 'SUPERVISOR') {
+    if (role === 'MANAGER') {
       const hr = await findActiveHr(str(b.hrUserId));
+      const rawShopIds: any[] = Array.isArray(b.shopIds) ? b.shopIds : [b.shopId].filter(Boolean);
+      const cleanShopIds = Array.from(new Set(rawShopIds.map((x) => str(x)).filter(Boolean)));
+      if (cleanShopIds.length > 0) {
+        const validShops = await prisma.shop.findMany({
+          where: { id: { in: cleanShopIds }, status: 'ACTIVE' },
+          select: { id: true },
+        });
+        if (validShops.length !== cleanShopIds.length) {
+          throw new ApiError(400, 'One or more selected shops are invalid or inactive', 'shopIds');
+        }
+      }
+      managerAssign = { hrUserId: hr.id, shopIds: cleanShopIds };
+    } else if (role === 'SUPERVISOR') {
+      let hrId = str(b.hrUserId);
+      const mgrId = str(b.managerUserId);
+      let resolvedManagerId: string | null = null;
+      if (mgrId) {
+        const mgr = await findActiveManager(mgrId);
+        resolvedManagerId = mgr.id;
+        if (!hrId && mgr.hrUserId) hrId = mgr.hrUserId;
+      }
+      const hr = await findActiveHr(hrId);
       const rawShopIds: any[] = Array.isArray(b.shopIds) ? b.shopIds : [b.shopId].filter(Boolean);
       const cleanShopIds = Array.from(new Set(rawShopIds.map((x) => str(x)).filter(Boolean)));
       if (cleanShopIds.length === 0) throw new ApiError(400, 'Select at least one shop for the supervisor', 'shopIds');
@@ -527,7 +640,7 @@ export async function createUser(req: AuthRequest, res: Response) {
       if (validShops.length !== cleanShopIds.length) {
         throw new ApiError(400, 'One or more selected shops are invalid or inactive', 'shopIds');
       }
-      supervisorAssign = { hrUserId: hr.id, shopIds: cleanShopIds };
+      supervisorAssign = { hrUserId: hr.id, managerUserId: resolvedManagerId, shopIds: cleanShopIds };
     } else if (role === 'EMPLOYEE') {
       employeeAssign = await resolveEmployeeAssignment(b);
     }
@@ -544,6 +657,7 @@ export async function createUser(req: AuthRequest, res: Response) {
     const customCode = await resolveCustomCode(b.employeeCode);
     if (customCode) {
       if (role === 'SUPERVISOR') ids = { ...ids, supervisorCode: customCode, employeeCode: customCode };
+      else if (role === 'MANAGER') ids = { ...ids, managerCode: customCode, employeeCode: customCode };
       else ids = { ...ids, employeeCode: customCode };
     }
     const passwordHash = await bcrypt.hash(password, 10);
@@ -564,11 +678,68 @@ export async function createUser(req: AuthRequest, res: Response) {
           district: profile.district,
           pinCode: profile.pinCode,
           roleId: roleRow.id,
+          hrUserId: managerAssign ? managerAssign.hrUserId : null,
           status: 'ACTIVE',
           mustChangePassword: true,
           createdById: req.user!.id,
         },
       });
+
+      if (managerAssign) {
+        if (managerAssign.shopIds.length > 0) {
+          await tx.managerShop.createMany({
+            data: managerAssign.shopIds.map((shopId) => ({ managerId: user.id, shopId })),
+          });
+        }
+        const morningShift = await tx.shift.findFirst({ where: { status: 'ACTIVE' }, orderBy: { id: 'asc' } });
+        const emp = await tx.employee.create({
+          data: {
+            employeeCode: customCode || ids.managerCode!,
+            userId: user.id,
+            fullName,
+            email: profile.email,
+            phone: profile.phone,
+            address: [profile.district, profile.state, profile.pinCode].filter(Boolean).join(', '),
+            department: 'Operations Management',
+            designation: 'Operations Manager',
+            employeeType: 'PERMANENT',
+            employmentStatus: 'ACTIVE',
+            currentShopId: managerAssign.shopIds[0] || null,
+            hrUserId: managerAssign.hrUserId,
+            assignmentType: 'SHOP',
+            district: profile.district,
+            pinCode: profile.pinCode,
+          },
+        });
+        if (managerAssign.shopIds.length > 0) {
+          await tx.employeeShopAssignment.createMany({
+            data: managerAssign.shopIds.map((shopId, i) => ({
+              employeeId: emp.id,
+              shopId,
+              isPrimary: i === 0,
+              status: 'ACTIVE',
+            })),
+          });
+        }
+        if (morningShift) {
+          await tx.employeeShift.create({
+            data: { employeeId: emp.id, shiftId: morningShift.id },
+          });
+        }
+        const leaveTypes = await tx.leaveType.findMany();
+        for (const lt of leaveTypes) {
+          await tx.leaveBalance.create({
+            data: {
+              employeeId: emp.id,
+              leaveTypeId: lt.id,
+              year: new Date().getFullYear(),
+              totalAllowed: lt.daysPerYear,
+              usedDays: 0,
+              remainingDays: lt.daysPerYear,
+            },
+          });
+        }
+      }
 
       if (supervisorAssign) {
         const sup = await tx.supervisor.create({
@@ -576,6 +747,7 @@ export async function createUser(req: AuthRequest, res: Response) {
             supervisorCode: ids.supervisorCode!,
             userId: user.id,
             hrUserId: supervisorAssign.hrUserId,
+            managerUserId: supervisorAssign.managerUserId,
             fullName,
             phone: profile.phone,
             department: 'Field Operations',
@@ -600,6 +772,7 @@ export async function createUser(req: AuthRequest, res: Response) {
             employmentStatus: 'ACTIVE',
             currentShopId: primaryShopId,
             hrUserId: supervisorAssign.hrUserId,
+            managerUserId: supervisorAssign.managerUserId,
             assignmentType: 'SHOP',
             district: profile.district,
             pinCode: profile.pinCode,
@@ -681,6 +854,7 @@ export async function createUser(req: AuthRequest, res: Response) {
             employmentStatus: 'ACTIVE',
             currentShopId: employeeAssign.shopId,
             supervisorId: employeeAssign.supervisorId,
+            managerUserId: employeeAssign.managerUserId,
             hrUserId: employeeAssign.hrUserId,
             assignmentType: employeeAssign.type,
             district: employeeAssign.district,
@@ -748,10 +922,33 @@ export async function updateUser(req: AuthRequest, res: Response) {
     await assertUnique(profile, id);
     const fullName = `${profile.firstName} ${profile.lastName}`;
 
-    let supAssign: { hrUserId: string; shopIds: string[] } | null = null;
+    let mgrAssign: { hrUserId: string; shopIds: string[] } | null = null;
+    let supAssign: { hrUserId: string; managerUserId: string | null; shopIds: string[] } | null = null;
     let empAssign: EmployeeAssignment | null = null;
-    if (existing.supervisor) {
+    if (existing.role.name === 'MANAGER') {
       const hr = await findActiveHr(str(b.hrUserId));
+      const rawShopIds: any[] = Array.isArray(b.shopIds) ? b.shopIds : [b.shopId].filter(Boolean);
+      const cleanShopIds = Array.from(new Set(rawShopIds.map((x) => str(x)).filter(Boolean)));
+      if (cleanShopIds.length > 0) {
+        const validShops = await prisma.shop.findMany({
+          where: { id: { in: cleanShopIds }, status: 'ACTIVE' },
+          select: { id: true },
+        });
+        if (validShops.length !== cleanShopIds.length) {
+          throw new ApiError(400, 'One or more selected shops are invalid or inactive', 'shopIds');
+        }
+      }
+      mgrAssign = { hrUserId: hr.id, shopIds: cleanShopIds };
+    } else if (existing.supervisor) {
+      let hrId = str(b.hrUserId);
+      const mgrId = str(b.managerUserId);
+      let resolvedManagerId: string | null = null;
+      if (mgrId) {
+        const mgr = await findActiveManager(mgrId);
+        resolvedManagerId = mgr.id;
+        if (!hrId && mgr.hrUserId) hrId = mgr.hrUserId;
+      }
+      const hr = await findActiveHr(hrId);
       const rawShopIds: any[] = Array.isArray(b.shopIds) ? b.shopIds : [b.shopId].filter(Boolean);
       const cleanShopIds = Array.from(new Set(rawShopIds.map((x) => str(x)).filter(Boolean)));
       if (cleanShopIds.length === 0) throw new ApiError(400, 'Select at least one shop for the supervisor', 'shopIds');
@@ -762,8 +959,8 @@ export async function updateUser(req: AuthRequest, res: Response) {
       if (validShops.length !== cleanShopIds.length) {
         throw new ApiError(400, 'One or more selected shops are invalid or inactive', 'shopIds');
       }
-      supAssign = { hrUserId: hr.id, shopIds: cleanShopIds };
-    } else if (existing.employee) {
+      supAssign = { hrUserId: hr.id, managerUserId: resolvedManagerId, shopIds: cleanShopIds };
+    } else if (existing.role.name !== 'HR' && existing.employee) {
       const currentType = existing.employee.assignmentType || (existing.employee.employeeType === 'MARKETING_EXECUTIVE' ? 'MARKETING' : 'SHOP');
       empAssign = await resolveEmployeeAssignment({ ...b, assignmentType: currentType });
     }
@@ -781,19 +978,60 @@ export async function updateUser(req: AuthRequest, res: Response) {
           state: profile.state,
           district: profile.district,
           pinCode: profile.pinCode,
+          ...(mgrAssign ? { hrUserId: mgrAssign.hrUserId } : {}),
         },
       });
+      if (existing.role.name === 'MANAGER' && mgrAssign) {
+        await tx.managerShop.deleteMany({ where: { managerId: id } });
+        if (mgrAssign.shopIds.length > 0) {
+          await tx.managerShop.createMany({
+            data: mgrAssign.shopIds.map((shopId) => ({ managerId: id, shopId })),
+          });
+        }
+        // keep HR -> Manager -> Supervisor -> Employee chain consistent
+        await tx.supervisor.updateMany({ where: { managerUserId: id }, data: { hrUserId: mgrAssign.hrUserId } });
+        await tx.employee.updateMany({ where: { managerUserId: id }, data: { hrUserId: mgrAssign.hrUserId } });
+        if (existing.employee) {
+          await tx.employee.update({
+            where: { id: existing.employee.id },
+            data: {
+              fullName,
+              email: profile.email,
+              phone: profile.phone,
+              address: [profile.district, profile.state, profile.pinCode].join(', '),
+              currentShopId: mgrAssign.shopIds[0] || null,
+              hrUserId: mgrAssign.hrUserId,
+              district: profile.district,
+              pinCode: profile.pinCode,
+            },
+          });
+          await tx.employeeShopAssignment.deleteMany({ where: { employeeId: existing.employee.id } });
+          if (mgrAssign.shopIds.length > 0) {
+            await tx.employeeShopAssignment.createMany({
+              data: mgrAssign.shopIds.map((shopId, i) => ({
+                employeeId: existing.employee!.id,
+                shopId,
+                isPrimary: i === 0,
+                status: 'ACTIVE' as const,
+              })),
+            });
+          }
+        }
+      }
       if (existing.supervisor && supAssign) {
         await tx.supervisor.update({
           where: { id: existing.supervisor.id },
-          data: { fullName, phone: profile.phone, hrUserId: supAssign.hrUserId },
+          data: { fullName, phone: profile.phone, hrUserId: supAssign.hrUserId, managerUserId: supAssign.managerUserId },
         });
         await tx.supervisorShop.deleteMany({ where: { supervisorId: existing.supervisor.id } });
         await tx.supervisorShop.createMany({
           data: supAssign.shopIds.map((sId) => ({ supervisorId: existing.supervisor!.id, shopId: sId })),
         });
-        // keep the HR -> Supervisor -> Employee chain consistent
-        await tx.employee.updateMany({ where: { supervisorId: existing.supervisor.id }, data: { hrUserId: supAssign.hrUserId } });
+        // keep the HR -> Manager -> Supervisor -> Employee chain consistent
+        await tx.employee.updateMany({
+          where: { supervisorId: existing.supervisor.id },
+          data: { hrUserId: supAssign.hrUserId, managerUserId: supAssign.managerUserId },
+        });
         if (existing.employee) {
           const primaryShopId = supAssign.shopIds[0];
           await tx.employee.update({
@@ -805,6 +1043,7 @@ export async function updateUser(req: AuthRequest, res: Response) {
               address: [profile.district, profile.state, profile.pinCode].join(', '),
               currentShopId: primaryShopId,
               hrUserId: supAssign.hrUserId,
+              managerUserId: supAssign.managerUserId,
               district: profile.district,
               pinCode: profile.pinCode,
             },
@@ -830,6 +1069,7 @@ export async function updateUser(req: AuthRequest, res: Response) {
             address: [profile.district, profile.state, profile.pinCode].join(', '),
             currentShopId: empAssign.shopId,
             supervisorId: empAssign.supervisorId,
+            managerUserId: empAssign.managerUserId,
             hrUserId: empAssign.hrUserId,
             district: empAssign.district,
             pinCode: empAssign.pinCode,
@@ -922,7 +1162,15 @@ export async function setUserStatus(req: AuthRequest, res: Response) {
     });
     let dependents = 0;
     if (status === 'INACTIVE') {
-      if (user.role.name === 'HR') dependents = await prisma.supervisor.count({ where: { hrUserId: id, status: 'ACTIVE' } });
+      if (user.role.name === 'HR') {
+        const [mgrs, sups] = await Promise.all([
+          prisma.user.count({ where: { hrUserId: id, role: { name: 'MANAGER' }, status: 'ACTIVE' } }),
+          prisma.supervisor.count({ where: { hrUserId: id, status: 'ACTIVE' } }),
+        ]);
+        dependents = mgrs + sups;
+      } else if (user.role.name === 'MANAGER') {
+        dependents = await prisma.supervisor.count({ where: { managerUserId: id, status: 'ACTIVE' } });
+      }
       if (user.supervisor) dependents = await prisma.employee.count({ where: { supervisorId: user.supervisor.id, employmentStatus: 'ACTIVE' } });
     }
     await createAuditLog(req.user?.id, status === 'ACTIVE' ? 'ACTIVATE_USER_ACCOUNT' : 'DEACTIVATE_USER_ACCOUNT', 'User', id, `${status} ${user.role.name} account ${user.username}`, req);
@@ -941,7 +1189,14 @@ export async function resetUserPassword(req: AuthRequest, res: Response) {
   try {
     const id = String(req.params.id);
     const user = await loadManagedUser(id);
-    const kind: SeqKind = user.role.name === 'HR' ? 'HR' : user.role.name === 'SUPERVISOR' ? 'SUPERVISOR' : 'EMPLOYEE';
+    const kind: SeqKind =
+      user.role.name === 'HR'
+        ? 'HR'
+        : user.role.name === 'MANAGER'
+          ? 'MANAGER'
+          : user.role.name === 'SUPERVISOR'
+            ? 'SUPERVISOR'
+            : 'EMPLOYEE';
     const password = resolvePassword(kind, req.body || {});
     await prisma.user.update({ where: { id }, data: { passwordHash: await bcrypt.hash(password, 10), mustChangePassword: true } });
     await createAuditLog(req.user?.id, 'RESET_USER_PASSWORD', 'User', id, `Password reset for ${user.role.name} account ${user.username}`, req);
@@ -1031,8 +1286,16 @@ export async function deleteUser(req: AuthRequest, res: Response) {
       await prisma.supervisor.delete({ where: { id: supId } });
     }
 
-    // If HR is being deleted, unlink supervisors and employees
+    // If MANAGER is being deleted, clean up managerShops and unlink supervisors & employees
+    if (user.role.name === 'MANAGER') {
+      await prisma.managerShop.deleteMany({ where: { managerId: user.id } });
+      await prisma.supervisor.updateMany({ where: { managerUserId: user.id }, data: { managerUserId: null } });
+      await prisma.employee.updateMany({ where: { managerUserId: user.id }, data: { managerUserId: null } });
+    }
+
+    // If HR is being deleted, unlink managers, supervisors and employees
     if (user.role.name === 'HR') {
+      await prisma.user.updateMany({ where: { hrUserId: user.id }, data: { hrUserId: null } });
       await prisma.supervisor.updateMany({ where: { hrUserId: user.id }, data: { hrUserId: null } });
       await prisma.employee.updateMany({ where: { hrUserId: user.id }, data: { hrUserId: null } });
     }
@@ -1051,7 +1314,7 @@ export async function deleteUser(req: AuthRequest, res: Response) {
 
 export async function getRoleMap(req: AuthRequest, res: Response) {
   try {
-    const [hrUsers, supervisors, employees, allShops] = await Promise.all([
+    const [hrUsers, managerUsers, supervisors, employees, allShops] = await Promise.all([
       prisma.user.findMany({
         where: { role: { name: 'HR' } },
         include: {
@@ -1060,6 +1323,14 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
               shopAssignments: { where: { status: 'ACTIVE' }, include: { shop: true } },
             },
           },
+        },
+        orderBy: { name: 'asc' },
+      }),
+      prisma.user.findMany({
+        where: { role: { name: 'MANAGER' } },
+        include: {
+          managerShops: { include: { shop: true } },
+          employee: { select: { employeeCode: true } },
         },
         orderBy: { name: 'asc' },
       }),
@@ -1116,6 +1387,7 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
         designation: e.designation,
         department: e.department,
         supervisorId: e.supervisorId || null,
+        managerUserId: e.managerUserId || null,
         hrUserId: e.hrUserId || null,
         shop: fmtShop(assignedShop),
         marketingLocation: e.marketingLocation
@@ -1148,7 +1420,8 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
       }
     }
 
-    const supsByHr = new Map<string, any[]>();
+    const supsByManager = new Map<string, any[]>();
+    const supsByHrDirect = new Map<string, any[]>();
     const unassignedSupervisors: any[] = [];
 
     for (const sup of supervisors) {
@@ -1165,16 +1438,59 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
         phone: sup.user?.phone || sup.phone || null,
         status: sup.user?.status || sup.status || 'ACTIVE',
         district: sup.user?.district || null,
+        managerUserId: sup.managerUserId || null,
         shops: supShops,
         employees: supEmps,
       };
 
-      if (sup.hrUserId) {
-        const list = supsByHr.get(sup.hrUserId) || [];
+      if (sup.managerUserId) {
+        const list = supsByManager.get(sup.managerUserId) || [];
         list.push(formattedSup);
-        supsByHr.set(sup.hrUserId, list);
+        supsByManager.set(sup.managerUserId, list);
+      } else if (sup.hrUserId) {
+        const list = supsByHrDirect.get(sup.hrUserId) || [];
+        list.push(formattedSup);
+        supsByHrDirect.set(sup.hrUserId, list);
       } else {
         unassignedSupervisors.push(formattedSup);
+      }
+    }
+
+    const managersByHr = new Map<string, any[]>();
+    const unassignedManagers: any[] = [];
+
+    for (const mgr of managerUsers) {
+      const mgrSups = supsByManager.get(mgr.id) || [];
+      const uniqueMgrShops = new Map<string, any>();
+      for (const ms of mgr.managerShops || []) {
+        const fs = fmtShop(ms.shop);
+        if (fs) uniqueMgrShops.set(fs.id, fs);
+      }
+      for (const s of mgrSups) {
+        for (const sh of s.shops) uniqueMgrShops.set(sh.id, sh);
+      }
+      const totalEmployees = mgrSups.reduce((sum, s) => sum + s.employees.length, 0);
+      const formattedMgr = {
+        id: mgr.id,
+        name: mgr.name,
+        username: mgr.username,
+        email: mgr.email,
+        phone: mgr.phone,
+        status: mgr.status,
+        district: mgr.district,
+        employeeCode: mgr.employee?.employeeCode || null,
+        hrUserId: mgr.hrUserId || null,
+        shops: Array.from(uniqueMgrShops.values()),
+        supervisors: mgrSups,
+        totalEmployees,
+      };
+
+      if (mgr.hrUserId) {
+        const list = managersByHr.get(mgr.hrUserId) || [];
+        list.push(formattedMgr);
+        managersByHr.set(mgr.hrUserId, list);
+      } else {
+        unassignedManagers.push(formattedMgr);
       }
     }
 
@@ -1184,14 +1500,17 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
         (hr.employee?.currentShopId ? shopById.get(hr.employee.currentShopId) : null) ||
         null;
 
-      const hrSups = supsByHr.get(hr.id) || [];
+      const hrManagers = managersByHr.get(hr.id) || [];
+      const hrSups = supsByHrDirect.get(hr.id) || [];
       const hrDirectEmps = directEmpsByHr.get(hr.id) || [];
 
-      // Collect unique shops under this HR (HR's workplace + all supervisors' shops + employees' shops)
       const uniqueShops = new Map<string, any>();
       if (workplaceShop) {
         const fs = fmtShop(workplaceShop);
         if (fs) uniqueShops.set(fs.id, fs);
+      }
+      for (const m of hrManagers) {
+        for (const sh of m.shops) uniqueShops.set(sh.id, sh);
       }
       for (const s of hrSups) {
         for (const sh of s.shops) uniqueShops.set(sh.id, sh);
@@ -1204,7 +1523,9 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
       }
 
       const totalEmployees =
-        hrDirectEmps.length + hrSups.reduce((sum, s) => sum + s.employees.length, 0);
+        hrDirectEmps.length +
+        hrSups.reduce((sum, s) => sum + s.employees.length, 0) +
+        hrManagers.reduce((sum, m) => sum + m.totalEmployees, 0);
 
       return {
         id: hr.id,
@@ -1217,6 +1538,7 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
         employeeCode: hr.employee?.employeeCode || null,
         workplaceShop: fmtShop(workplaceShop),
         shops: Array.from(uniqueShops.values()),
+        managers: hrManagers,
         supervisors: hrSups,
         directEmployees: hrDirectEmps,
         totalEmployees,
@@ -1226,6 +1548,7 @@ export async function getRoleMap(req: AuthRequest, res: Response) {
     return res.json({
       success: true,
       hrs,
+      unassignedManagers,
       unassignedSupervisors,
       unassignedEmployees,
     });

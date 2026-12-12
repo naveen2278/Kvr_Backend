@@ -33,6 +33,15 @@ export const DEFAULT_MATRIX: Record<string, string[]> = {
     'LEAVE_MANAGE',
     'REPORTS_VIEW',
   ],
+  MANAGER: [
+    'DASHBOARD_VIEW',
+    'EMPLOYEE_MANAGE',
+    'SHOP_MANAGE',
+    'SHIFT_MANAGE',
+    'ATTENDANCE_VIEW',
+    'LEAVE_MANAGE',
+    'REPORTS_VIEW',
+  ],
   SUPERVISOR: [
     'DASHBOARD_VIEW',
     'SHIFT_MANAGE',
@@ -123,7 +132,7 @@ export async function getRolesAndPermissions(req: AuthRequest, res: Response) {
       return a.name.localeCompare(b.name);
     });
 
-    const roleNames = ['SUPER_ADMIN', 'HR', 'SUPERVISOR', 'EMPLOYEE'];
+    const roleNames = ['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'];
     const rolesFromDb = await prisma.role.findMany({
       where: { name: { in: roleNames } },
       include: {
@@ -186,7 +195,7 @@ export async function updateRolesAndPermissions(req: AuthRequest, res: Response)
     const allRoles = await prisma.role.findMany();
     const allPerms = await prisma.permission.findMany();
 
-    const allowedTargetRoles = ['HR', 'SUPERVISOR', 'EMPLOYEE'];
+    const allowedTargetRoles = ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'];
     const updatedRoleNames: string[] = [];
 
     for (const [roleName, codes] of Object.entries(matrix)) {

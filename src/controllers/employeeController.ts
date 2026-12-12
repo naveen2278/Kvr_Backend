@@ -23,6 +23,19 @@ async function visibilityFilter(req: AuthRequest): Promise<any | null> {
       ],
     };
   }
+  if (u.role === 'MANAGER') {
+    return {
+      AND: [
+        { user: { role: { name: { notIn: ['SUPER_ADMIN', 'HR', 'MANAGER'] } } } },
+        {
+          OR: [
+            { managerUserId: u.id },
+            { supervisor: { managerUserId: u.id } },
+          ],
+        },
+      ],
+    };
+  }
   if (u.role === 'SUPERVISOR') return { supervisorId: u.supervisorId ?? '__none__' };
   return { id: u.employeeId ?? '__none__' };
 }

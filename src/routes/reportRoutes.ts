@@ -11,7 +11,7 @@ import { authenticateToken, requireRole } from '../middleware/auth';
 const router = Router();
 
 router.use(authenticateToken);
-router.use(requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']));
+router.use(requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']));
 
 router.get('/employee', getEmployeeReports);
 router.get('/attendance', getAttendanceReports);

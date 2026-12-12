@@ -34,14 +34,38 @@ export async function login(req: AuthRequest, res: Response) {
         role: true,
         employee: {
           include: {
-            shopAssignments: { include: { shop: true } },
+            shopAssignments: {
+              include: {
+                shop: {
+                  include: {
+                    supervisorShops: {
+                      include: {
+                        supervisor: {
+                          include: {
+                            user: { select: { email: true, phone: true, avatarUrl: true, username: true } },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
             employeeShifts: { include: { shift: true } },
+            supervisor: {
+              include: {
+                user: { select: { email: true, phone: true, avatarUrl: true, username: true } },
+              },
+            },
           },
         },
         supervisor: {
           include: {
             assignedShops: { include: { shop: true } },
           },
+        },
+        managerShops: {
+          include: { shop: true },
         },
       },
     });
@@ -106,16 +130,33 @@ export async function login(req: AuthRequest, res: Response) {
         role: user.role.name,
         roleDisplayName: user.role.displayName,
         employee: user.employee
-          ? {
-              id: user.employee.id,
-              employeeCode: user.employee.employeeCode,
-              fullName: user.employee.fullName,
-              department: user.employee.department,
-              designation: user.employee.designation,
-              employeeType: user.employee.employeeType,
-              assignedShop: user.employee.shopAssignments[0]?.shop || null,
-              assignedShift: user.employee.employeeShifts[0]?.shift || null,
-            }
+          ? (() => {
+              const empSup =
+                user.employee.supervisor ||
+                user.employee.shopAssignments?.[0]?.shop?.supervisorShops?.[0]?.supervisor ||
+                null;
+              return {
+                id: user.employee.id,
+                employeeCode: user.employee.employeeCode,
+                fullName: user.employee.fullName,
+                department: user.employee.department,
+                designation: user.employee.designation,
+                employeeType: user.employee.employeeType,
+                assignedShop: user.employee.shopAssignments[0]?.shop || null,
+                assignedShift: user.employee.employeeShifts[0]?.shift || null,
+                supervisor: empSup
+                  ? {
+                      id: empSup.id,
+                      supervisorCode: empSup.supervisorCode,
+                      fullName: empSup.fullName,
+                      phone: empSup.phone || empSup.user?.phone || null,
+                      email: empSup.user?.email || null,
+                      department: empSup.department || 'Retail & Field Operations',
+                      avatarUrl: empSup.user?.avatarUrl || null,
+                    }
+                  : null,
+              };
+            })()
           : null,
         supervisor: user.supervisor
           ? {
@@ -125,6 +166,8 @@ export async function login(req: AuthRequest, res: Response) {
               assignedShops: user.supervisor.assignedShops.map((as) => as.shop),
             }
           : null,
+        hrUserId: user.hrUserId || null,
+        managedShops: (user.managerShops || []).map((ms) => ms.shop),
       },
     });
   } catch (error: any) {
@@ -146,14 +189,38 @@ export async function getMe(req: AuthRequest, res: Response) {
         role: true,
         employee: {
           include: {
-            shopAssignments: { include: { shop: true } },
+            shopAssignments: {
+              include: {
+                shop: {
+                  include: {
+                    supervisorShops: {
+                      include: {
+                        supervisor: {
+                          include: {
+                            user: { select: { email: true, phone: true, avatarUrl: true, username: true } },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
             employeeShifts: { include: { shift: true } },
+            supervisor: {
+              include: {
+                user: { select: { email: true, phone: true, avatarUrl: true, username: true } },
+              },
+            },
           },
         },
         supervisor: {
           include: {
             assignedShops: { include: { shop: true } },
           },
+        },
+        managerShops: {
+          include: { shop: true },
         },
       },
     });
@@ -179,16 +246,33 @@ export async function getMe(req: AuthRequest, res: Response) {
         role: user.role.name,
         roleDisplayName: user.role.displayName,
         employee: user.employee
-          ? {
-              id: user.employee.id,
-              employeeCode: user.employee.employeeCode,
-              fullName: user.employee.fullName,
-              department: user.employee.department,
-              designation: user.employee.designation,
-              employeeType: user.employee.employeeType,
-              assignedShop: user.employee.shopAssignments[0]?.shop || null,
-              assignedShift: user.employee.employeeShifts[0]?.shift || null,
-            }
+          ? (() => {
+              const empSup =
+                user.employee.supervisor ||
+                user.employee.shopAssignments?.[0]?.shop?.supervisorShops?.[0]?.supervisor ||
+                null;
+              return {
+                id: user.employee.id,
+                employeeCode: user.employee.employeeCode,
+                fullName: user.employee.fullName,
+                department: user.employee.department,
+                designation: user.employee.designation,
+                employeeType: user.employee.employeeType,
+                assignedShop: user.employee.shopAssignments[0]?.shop || null,
+                assignedShift: user.employee.employeeShifts[0]?.shift || null,
+                supervisor: empSup
+                  ? {
+                      id: empSup.id,
+                      supervisorCode: empSup.supervisorCode,
+                      fullName: empSup.fullName,
+                      phone: empSup.phone || empSup.user?.phone || null,
+                      email: empSup.user?.email || null,
+                      department: empSup.department || 'Retail & Field Operations',
+                      avatarUrl: empSup.user?.avatarUrl || null,
+                    }
+                  : null,
+              };
+            })()
           : null,
         supervisor: user.supervisor
           ? {
@@ -198,6 +282,8 @@ export async function getMe(req: AuthRequest, res: Response) {
               assignedShops: user.supervisor.assignedShops.map((as) => as.shop),
             }
           : null,
+        hrUserId: user.hrUserId || null,
+        managedShops: (user.managerShops || []).map((ms) => ms.shop),
       },
     });
   } catch (error: any) {

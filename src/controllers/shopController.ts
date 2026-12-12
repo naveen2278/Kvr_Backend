@@ -14,11 +14,33 @@ export async function getShops(req: AuthRequest, res: Response) {
         select: { shopId: true },
       });
       where.id = { in: supShops.map((s) => s.shopId) };
+    } else if (userRole === 'MANAGER' && req.user?.id) {
+      const mgrId = req.user.id;
+      const [mgrShops, supShops] = await Promise.all([
+        prisma.managerShop.findMany({
+          where: { managerId: mgrId },
+          select: { shopId: true },
+        }),
+        prisma.supervisorShop.findMany({
+          where: { supervisor: { managerUserId: mgrId, status: 'ACTIVE' } },
+          select: { shopId: true },
+        }),
+      ]);
+      const allowedShopIds = new Set<string>();
+      mgrShops.forEach((s) => allowedShopIds.add(s.shopId));
+      supShops.forEach((s) => allowedShopIds.add(s.shopId));
+      if (allowedShopIds.size > 0) {
+        where.id = { in: Array.from(allowedShopIds) };
+      }
     } else if (userRole === 'HR' && req.user?.id) {
       const hrId = req.user.id;
-      const [supShops, hrEmp] = await Promise.all([
+      const [supShops, mgrShops, hrEmp] = await Promise.all([
         prisma.supervisorShop.findMany({
           where: { supervisor: { hrUserId: hrId, status: 'ACTIVE' } },
+          select: { shopId: true },
+        }),
+        prisma.managerShop.findMany({
+          where: { manager: { hrUserId: hrId, status: 'ACTIVE' } },
           select: { shopId: true },
         }),
         prisma.employee.findUnique({
@@ -28,6 +50,7 @@ export async function getShops(req: AuthRequest, res: Response) {
       ]);
       const allowedShopIds = new Set<string>();
       supShops.forEach((s) => allowedShopIds.add(s.shopId));
+      mgrShops.forEach((s) => allowedShopIds.add(s.shopId));
       if (hrEmp?.currentShopId) allowedShopIds.add(hrEmp.currentShopId);
       hrEmp?.shopAssignments?.forEach((a) => allowedShopIds.add(a.shopId));
       if (allowedShopIds.size > 0) {
@@ -153,6 +176,12 @@ export async function createShop(req: AuthRequest, res: Response) {
       },
     });
 
+    if (req.user?.role === 'MANAGER' && req.user?.id) {
+      await prisma.managerShop.create({
+        data: { managerId: req.user.id, shopId: shop.id },
+      }).catch(() => {});
+    }
+
     if (supervisorIds && Array.isArray(supervisorIds)) {
       for (const supId of supervisorIds) {
         await prisma.supervisorShop.create({
@@ -227,6 +256,12 @@ export async function updateShop(req: AuthRequest, res: Response) {
         status,
       },
     });
+
+    if (req.user?.role === 'MANAGER' && req.user?.id) {
+      await prisma.managerShop.create({
+        data: { managerId: req.user.id, shopId: shop.id },
+      }).catch(() => {});
+    }
 
     if (supervisorIds && Array.isArray(supervisorIds)) {
       await prisma.supervisorShop.deleteMany({ where: { shopId: id } });

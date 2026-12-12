@@ -9,6 +9,17 @@ import prisma from '../config/db';
  * changed later from the admin panel survives restarts.
  */
 export async function ensureInitialAdmin(opts: { reset?: boolean } = {}): Promise<'created' | 'exists' | 'reset' | 'skipped'> {
+  // Always ensure core roles exist in MongoDB (including MANAGER)
+  await prisma.role.upsert({
+    where: { name: 'MANAGER' },
+    update: {},
+    create: {
+      name: 'MANAGER',
+      displayName: 'Operations Manager',
+      description: 'Manages assigned shops, supervisors, and field operations under HR',
+    },
+  }).catch(() => {});
+
   const username = (process.env.ADMIN_USERNAME || 'kvrbestadmin').trim().toLowerCase();
   const password = process.env.ADMIN_INITIAL_PASSWORD || '';
   if (!password) {

@@ -21,9 +21,9 @@ import { authenticateToken, requireRole } from '../middleware/auth';
 
 const router = Router();
 
-// Server-side enforcement: ONLY the Super Admin may use anything under /api/role-management
+// Server-side enforcement: Super Admin, HR, and Manager
 router.use(authenticateToken);
-router.use(requireRole(['SUPER_ADMIN']));
+router.use(requireRole(['SUPER_ADMIN', 'HR', 'MANAGER']));
 
 router.get('/summary', getSummary);
 router.get('/role-map', getRoleMap);

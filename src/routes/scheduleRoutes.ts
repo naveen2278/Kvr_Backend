@@ -10,7 +10,7 @@ const router = Router();
 
 router.use(authenticateToken);
 router.get('/weekly', getWeeklySchedule);
-router.post('/weekly', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), createWeeklySchedule);
-router.post('/bulk-shift', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), bulkShiftChange);
+router.post('/weekly', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']), createWeeklySchedule);
+router.post('/bulk-shift', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']), bulkShiftChange);
 
 export default router;

@@ -15,8 +15,8 @@ router.use(authenticateToken);
 router.get('/types', getLeaveTypes);
 router.get('/requests', getLeaveRequests);
 router.post('/apply', applyLeave);
-router.post('/requests/:id/approve', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), approveLeave);
-router.post('/requests/:id/reject', requireRole(['SUPER_ADMIN', 'HR', 'SUPERVISOR']), rejectLeave);
+router.post('/requests/:id/approve', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']), approveLeave);
+router.post('/requests/:id/reject', requireRole(['SUPER_ADMIN', 'HR', 'MANAGER', 'SUPERVISOR']), rejectLeave);
 router.get('/balances', getLeaveBalances);
 
 export default router;

@@ -3,6 +3,62 @@ import prisma from '../config/db';
 import { AuthRequest, createAuditLog } from '../middleware/auth';
 import { validateGeofence } from '../utils/geo';
 
+const WEEK_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+function parseHHMM(raw?: string | null): number | null {
+  if (!raw) return null;
+  const parts = String(raw).trim().split(':');
+  if (parts.length < 2) return null;
+  const h = Number(parts[0]);
+  const m = Number(parts[1]);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return null;
+  return h * 60 + m;
+}
+
+function formatMins12h(totalMins: number): string {
+  const norm = ((totalMins % 1440) + 1440) % 1440;
+  const h = Math.floor(norm / 60);
+  const m = norm % 60;
+  const period = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+/**
+ * Computes current IST (Asia/Kolkata, UTC+5:30) clock & resolves the shop's
+ * fixed opening/closing window for today (dayTimings[today] -> openingTime/closingTime).
+ */
+function getShopTimeWindowIST(shop: any, now: Date) {
+  const istMs = now.getTime() + 330 * 60 * 1000;
+  const ist = new Date(istMs);
+  const todayKey = WEEK_DAYS[ist.getUTCDay()];
+  const nowMin = ist.getUTCHours() * 60 + ist.getUTCMinutes();
+
+  const workingDays: string[] = Array.isArray(shop?.workingDays) ? shop.workingDays.map(String) : [];
+  const isClosedToday = workingDays.length > 0 && !workingDays.includes(todayKey);
+
+  const dayTimings = shop?.dayTimings && typeof shop.dayTimings === 'object' ? shop.dayTimings : null;
+  const todayTiming = dayTimings?.[todayKey];
+  const openRaw = todayTiming?.openingTime || shop?.openingTime || '06:00';
+  const closeRaw = todayTiming?.closingTime || shop?.closingTime || '22:00';
+
+  const openMin = parseHHMM(openRaw) ?? 360;
+  const closeMin = parseHHMM(closeRaw) ?? 1320;
+  const checkInOpenMin = Math.max(0, openMin - 30);
+
+  return {
+    todayKey,
+    nowMin,
+    isClosedToday,
+    openMin,
+    closeMin,
+    checkInOpenMin,
+    openLabel: formatMins12h(openMin),
+    closeLabel: formatMins12h(closeMin),
+    checkInOpenLabel: formatMins12h(checkInOpenMin),
+  };
+}
+
 export async function getAttendance(req: AuthRequest, res: Response) {
   try {
     const { date, startDate, endDate, employeeId, shopId, shiftId, status } = req.query;
@@ -50,7 +106,7 @@ export async function getAttendance(req: AuthRequest, res: Response) {
 export async function checkIn(req: AuthRequest, res: Response) {
   try {
     let { employeeId, shopId, shiftId, latitude, longitude, accuracy } = req.body;
-    const isHr = req.user?.role === 'HR';
+    const isHr = req.user?.role === 'HR' || req.user?.role === 'MANAGER';
 
     // Default to authenticated employee if not supplied
     if (!employeeId && req.user?.employeeId) {
@@ -246,11 +302,40 @@ export async function checkIn(req: AuthRequest, res: Response) {
       });
     }
 
-    // Check late arrival
-    const [startHour, startMin] = shift.startTime.split(':').map(Number);
-    const shiftStartTime = new Date(todayDateOnly);
-    shiftStartTime.setHours(startHour, startMin + shift.gracePeriodMinutes, 0);
-    const isLate = now > shiftStartTime;
+    // Shop Fixed Time Enforcement (for non-HR users):
+    // - Check-in allowed from 30 minutes BEFORE shop opening up to shop closing time.
+    // - Checking in AFTER the shop's regular opening time marks the punch as LATE ARRIVAL.
+    const shopWindow = getShopTimeWindowIST(shop, now);
+    let isLate = false;
+    let lateByMinutes = 0;
+
+    if (!isHr) {
+      if (shopWindow.isClosedToday) {
+        return res.status(400).json({
+          success: false,
+          code: 'SHOP_CLOSED',
+          message: `Shop is closed today (${shopWindow.todayKey}). Check-in is not allowed on a weekly off.`,
+        });
+      }
+      if (shopWindow.nowMin < shopWindow.checkInOpenMin) {
+        return res.status(400).json({
+          success: false,
+          code: 'TOO_EARLY',
+          message: `Check-in opens at ${shopWindow.checkInOpenLabel} (30 mins before shop opening at ${shopWindow.openLabel}).`,
+        });
+      }
+      if (shopWindow.nowMin > shopWindow.closeMin) {
+        return res.status(400).json({
+          success: false,
+          code: 'SHOP_HOURS_ENDED',
+          message: `Shop hours (${shopWindow.openLabel} – ${shopWindow.closeLabel}) have ended. Check-in is closed for today.`,
+        });
+      }
+      if (shopWindow.nowMin > shopWindow.openMin) {
+        isLate = true;
+        lateByMinutes = shopWindow.nowMin - shopWindow.openMin;
+      }
+    }
 
     let attendance;
     if (existing) {
@@ -264,7 +349,9 @@ export async function checkIn(req: AuthRequest, res: Response) {
           checkInDistance: distance,
           status: isLate ? 'LATE' : 'PRESENT',
           isLateArrival: isLate,
-          remarks: `Checked in within ${distance}m of ${shop.name}`,
+          remarks: isLate
+            ? `Late arrival (${lateByMinutes}m after ${shopWindow.openLabel}) · within ${distance}m of ${shop.name}`
+            : `Checked in within ${distance}m of ${shop.name}`,
         },
       });
     } else {
@@ -281,7 +368,9 @@ export async function checkIn(req: AuthRequest, res: Response) {
           checkInDistance: distance,
           status: isLate ? 'LATE' : 'PRESENT',
           isLateArrival: isLate,
-          remarks: `Checked in within ${distance}m of ${shop.name}`,
+          remarks: isLate
+            ? `Late arrival (${lateByMinutes}m after ${shopWindow.openLabel}) · within ${distance}m of ${shop.name}`
+            : `Checked in within ${distance}m of ${shop.name}`,
         },
       });
     }
@@ -304,11 +393,16 @@ export async function checkIn(req: AuthRequest, res: Response) {
 
     return res.status(200).json({
       success: true,
-      message: 'CHECK-IN ACCEPTED',
+      message: isLate ? 'CHECK-IN ACCEPTED (LATE ARRIVAL)' : 'CHECK-IN ACCEPTED',
+      isLateArrival: isLate,
+      lateByMinutes,
       attendance,
       details: {
         checkInTime: now.toISOString(),
         shopName: shop.name,
+        shopHours: `${shopWindow.openLabel} – ${shopWindow.closeLabel}`,
+        isLateArrival: isLate,
+        lateByMinutes,
         gpsAccuracy: accuracy ? `${accuracy} m` : 'Accurate',
         distanceMeters: distance,
         locationStatus: 'Within permitted geofence',
@@ -329,7 +423,7 @@ export async function checkIn(req: AuthRequest, res: Response) {
 export async function checkOut(req: AuthRequest, res: Response) {
   try {
     let { employeeId, shopId, shiftId, latitude, longitude, accuracy } = req.body;
-    const isHr = req.user?.role === 'HR';
+    const isHr = req.user?.role === 'HR' || req.user?.role === 'MANAGER';
 
     if (!employeeId && req.user?.employeeId) {
       employeeId = req.user.employeeId;
@@ -364,6 +458,25 @@ export async function checkOut(req: AuthRequest, res: Response) {
         success: false,
         message: 'No active check-in found for today to check-out from',
       });
+    }
+
+    // Enforce shop fixed time window for check-out (non-HR)
+    if (!isHr && attendance.shop) {
+      const shopWindow = getShopTimeWindowIST(attendance.shop, now);
+      if (shopWindow.isClosedToday) {
+        return res.status(400).json({
+          success: false,
+          code: 'SHOP_CLOSED',
+          message: `Shop is closed today (${shopWindow.todayKey}). Check-out is not available.`,
+        });
+      }
+      if (shopWindow.nowMin < shopWindow.checkInOpenMin || shopWindow.nowMin > shopWindow.closeMin) {
+        return res.status(400).json({
+          success: false,
+          code: 'OUTSIDE_SHOP_HOURS',
+          message: `Check-out is only allowed during shop hours (${shopWindow.openLabel} – ${shopWindow.closeLabel}).`,
+        });
+      }
     }
 
     // Calculate duration in minutes

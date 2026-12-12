@@ -39,14 +39,8 @@ export async function authenticateToken(req: AuthRequest, res: Response, next: N
       return res.status(401).json({ success: false, message: 'User not active or invalid. Please re-login.' });
     }
 
-    // Temporary (default) credentials must be replaced before anything else can be used.
-    if (user.mustChangePassword && !req.originalUrl.startsWith('/api/auth/')) {
-      return res.status(403).json({
-        success: false,
-        code: 'PASSWORD_CHANGE_REQUIRED',
-        message: 'You must change your temporary password before continuing',
-      });
-    }
+    // Users with a temporary password may choose "Later" and continue using the app;
+    // the app shows a daily reminder until mustChangePassword is cleared via /api/auth/change-password.
 
     req.user = {
       id: user.id,
