@@ -195,7 +195,7 @@ async function eligibleSupervisors(opts: { hrUserId?: string; managerUserId?: st
 
 interface EmployeeAssignment {
   type: 'SHOP' | 'MARKETING';
-  hrUserId: string;
+  hrUserId: string | null;
   managerUserId: string | null;
   supervisorId: string;
   shopId: string | null;
@@ -209,18 +209,45 @@ async function resolveEmployeeAssignment(b: any): Promise<EmployeeAssignment> {
   if (type !== 'SHOP' && type !== 'MARKETING') {
     throw new ApiError(400, 'Select Shop or Marketing', 'assignmentType');
   }
-  const hr = await findActiveHr(str(b.hrUserId));
-  const managerUserId = str(b.managerUserId) || undefined;
+
+  let managerUserId: string | null = null;
+  let hrUserId: string | null = null;
+
+  if (str(b.managerUserId)) {
+    const mgr = await findActiveManager(str(b.managerUserId));
+    managerUserId = mgr.id;
+    hrUserId = mgr.hrUserId || (str(b.hrUserId) || null);
+  } else if (str(b.hrUserId)) {
+    const hr = await findActiveHr(str(b.hrUserId));
+    hrUserId = hr.id;
+  } else {
+    throw new ApiError(400, 'Select a valid Manager', 'managerUserId');
+  }
+
   const supervisorId = str(b.supervisorId);
   if (!supervisorId) throw new ApiError(400, 'Select a supervisor', 'supervisorId');
 
   if (type === 'SHOP') {
     const shop = await findActiveShop(str(b.shopId));
-    const ok = (await eligibleSupervisors({ hrUserId: hr.id, managerUserId, shopId: shop.id })).find((s) => s.id === supervisorId);
-    if (!ok) throw new ApiError(400, 'This supervisor is not assigned to the selected HR and shop', 'supervisorId');
+    const ok = (
+      await eligibleSupervisors({
+        hrUserId: managerUserId ? undefined : hrUserId || undefined,
+        managerUserId: managerUserId || undefined,
+        shopId: shop.id,
+      })
+    ).find((s) => s.id === supervisorId);
+    if (!ok) {
+      throw new ApiError(
+        400,
+        managerUserId
+          ? 'This supervisor is not assigned to the selected Manager and shop'
+          : 'This supervisor is not assigned to the selected HR and shop',
+        'supervisorId'
+      );
+    }
     return {
       type,
-      hrUserId: hr.id,
+      hrUserId: hrUserId || ok.hrUserId || null,
       managerUserId: ok.managerUserId || managerUserId || null,
       supervisorId,
       shopId: shop.id,
@@ -247,11 +274,26 @@ async function resolveEmployeeAssignment(b: any): Promise<EmployeeAssignment> {
     }
     shopId = shop.id;
   }
-  const ok = (await eligibleSupervisors({ hrUserId: hr.id, managerUserId, shopId: undefined, district })).find((s) => s.id === supervisorId);
-  if (!ok) throw new ApiError(400, 'This supervisor is not assigned to the selected HR in this district', 'supervisorId');
+  const ok = (
+    await eligibleSupervisors({
+      hrUserId: managerUserId ? undefined : hrUserId || undefined,
+      managerUserId: managerUserId || undefined,
+      shopId: undefined,
+      district,
+    })
+  ).find((s) => s.id === supervisorId);
+  if (!ok) {
+    throw new ApiError(
+      400,
+      managerUserId
+        ? 'This supervisor is not assigned to the selected Manager in this district'
+        : 'This supervisor is not assigned to the selected HR in this district',
+      'supervisorId'
+    );
+  }
   return {
     type,
-    hrUserId: hr.id,
+    hrUserId: hrUserId || ok.hrUserId || null,
     managerUserId: ok.managerUserId || managerUserId || null,
     supervisorId,
     shopId,
