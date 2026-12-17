@@ -362,7 +362,7 @@ export async function checkIn(req: AuthRequest, res: Response) {
         date: todayDateOnly,
         shopId: { not: shop.id },
         checkInTime: { not: null },
-        checkOutTime: null,
+        OR: [{ checkOutTime: null }, { checkOutTime: { isSet: false } }],
       },
     });
     for (const prevAtt of openOtherAttendances) {
@@ -439,6 +439,7 @@ export async function checkIn(req: AuthRequest, res: Response) {
           shiftId: shift.id,
           date: todayDateOnly,
           checkInTime: now,
+          checkOutTime: null,
           checkInLat: parseFloat(latitude),
           checkInLng: parseFloat(longitude),
           checkInAccuracy: accuracy ? parseFloat(accuracy) : null,
@@ -498,13 +499,14 @@ export async function checkIn(req: AuthRequest, res: Response) {
  */
 async function findActiveCheckIn(employeeId: string, shopId?: string) {
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const notCheckedOut = [{ checkOutTime: null }, { checkOutTime: { isSet: false } }];
   if (shopId) {
     const byShop = await prisma.attendance.findFirst({
       where: {
         employeeId: String(employeeId),
         shopId: String(shopId),
         checkInTime: { gte: since },
-        checkOutTime: null,
+        OR: notCheckedOut,
       },
       include: { shop: true, shift: true },
       orderBy: { checkInTime: 'desc' },
@@ -515,7 +517,7 @@ async function findActiveCheckIn(employeeId: string, shopId?: string) {
     where: {
       employeeId: String(employeeId),
       checkInTime: { gte: since },
-      checkOutTime: null,
+      OR: notCheckedOut,
     },
     include: { shop: true, shift: true },
     orderBy: { checkInTime: 'desc' },
