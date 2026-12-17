@@ -64,6 +64,16 @@ app.use((req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
+// Root & API base info (prevents default Express "Cannot GET /" when visiting the base URL)
+app.get(['/', '/api'], (_req: Request, res: Response) => {
+  res.json({
+    status: 'ONLINE',
+    system: 'Geo-Location Based Workforce Management API',
+    version: '1.0.0',
+    health: '/api/health',
+  });
+});
+
 // Health Check (also reports whether the database is reachable)
 app.get('/api/health', async (req: Request, res: Response) => {
   let database: 'connected' | 'unreachable' = 'unreachable';
