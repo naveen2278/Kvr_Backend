@@ -4,8 +4,7 @@ import {
   getLateLogs,
   checkIn,
   checkOut,
-  startPause,
-  endPause,
+  togglePause,
   validateGPS,
   requestCheckInApproval,
   getCheckInApprovalRequests,
@@ -21,8 +20,7 @@ router.get('/', getAttendance);
 router.get('/late-logs', getLateLogs);
 router.post('/check-in', checkIn);
 router.post('/check-out', checkOut);
-router.post('/pause/start', startPause);
-router.post('/pause/end', endPause);
+router.post('/pause/toggle', togglePause);
 router.post('/validate-gps', validateGPS);
 
 // Check-In Approval (Accidental Check-Out Re-Check-In) workflow

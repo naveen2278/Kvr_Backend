@@ -495,25 +495,37 @@ export async function checkOut(req: AuthRequest, res: Response) {
       distance = geoCheck.distance;
     }
 
-    // Auto-close any active Break/Lunch pause on Check-Out
-    let breakMinutes = attendance.breakMinutes || 0;
-    let lunchMinutes = attendance.lunchMinutes || 0;
-    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
-    if (attendance.activePauseType && attendance.activePauseStart) {
-      const pauseElapsedSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
-      const pauseElapsedMin = Math.max(1, Math.round(pauseElapsedSec / 60));
-      if (attendance.activePauseType === 'BREAK') breakMinutes += pauseElapsedMin;
-      else if (attendance.activePauseType === 'LUNCH') lunchMinutes += pauseElapsedMin;
-
-      const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime && p.type === attendance.activePauseType);
+    // Finalize any active break/lunch pause on check-out
+    let breakMinutes = (attendance as any).breakMinutes || 0;
+    let lunchMinutes = (attendance as any).lunchMinutes || 0;
+    const pauseLogs: any[] = Array.isArray((attendance as any).pauseLogs)
+      ? [...((attendance as any).pauseLogs as any[])]
+      : [];
+    if ((attendance as any).activePauseType && (attendance as any).activePauseStart) {
+      const pStart = new Date((attendance as any).activePauseStart);
+      const pSecs = Math.max(1, Math.round((now.getTime() - pStart.getTime()) / 1000));
+      const pMins = Math.max(1, Math.round(pSecs / 60));
+      if ((attendance as any).activePauseType === 'BREAK') {
+        breakMinutes += pMins;
+      } else {
+        lunchMinutes += pMins;
+      }
+      const openIdx = pauseLogs.findIndex((p) => !p.endTime);
       if (openIdx >= 0) {
-        const realIdx = pauseLogs.length - 1 - openIdx;
-        pauseLogs[realIdx] = {
-          ...pauseLogs[realIdx],
+        pauseLogs[openIdx] = {
+          ...pauseLogs[openIdx],
           endTime: now.toISOString(),
-          durationSeconds: pauseElapsedSec,
-          durationMinutes: pauseElapsedMin,
+          durationMinutes: pMins,
+          durationSeconds: pSecs,
         };
+      } else {
+        pauseLogs.push({
+          type: (attendance as any).activePauseType,
+          startTime: pStart.toISOString(),
+          endTime: now.toISOString(),
+          durationMinutes: pMins,
+          durationSeconds: pSecs,
+        });
       }
     }
 
@@ -530,7 +542,7 @@ export async function checkOut(req: AuthRequest, res: Response) {
         lunchMinutes,
         activePauseType: null,
         activePauseStart: null,
-        pauseLogs,
+        pauseLogs: pauseLogs as any,
       },
       include: { employee: true, shop: true, shift: true },
     });
@@ -551,177 +563,6 @@ export async function checkOut(req: AuthRequest, res: Response) {
     });
   } catch (error: any) {
     console.error('Check-out error:', error);
-    return res.status(500).json({ success: false, message: error.message });
-  }
-}
-
-async function resolveEmployeeIdForUser(req: AuthRequest): Promise<string | null> {
-  if (req.user?.employeeId) return req.user.employeeId;
-  if (req.user?.id) {
-    const emp = await prisma.employee.findFirst({
-      where: { userId: req.user.id },
-      select: { id: true },
-    });
-    if (emp) return emp.id;
-  }
-  return null;
-}
-
-export async function startPause(req: AuthRequest, res: Response) {
-  try {
-    const rawType = String(req.body?.type || '').toUpperCase();
-    if (rawType !== 'BREAK' && rawType !== 'LUNCH') {
-      return res.status(400).json({ success: false, message: 'Pause type must be BREAK or LUNCH' });
-    }
-
-    const employeeId = req.body?.employeeId ? String(req.body.employeeId) : await resolveEmployeeIdForUser(req);
-    if (!employeeId) {
-      return res.status(400).json({ success: false, message: 'Employee record not found' });
-    }
-
-    const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId,
-        date: todayDateOnly,
-        checkInTime: { not: null },
-        checkOutTime: null,
-      },
-      orderBy: { checkInTime: 'desc' },
-    });
-
-    if (!attendance) {
-      return res.status(400).json({ success: false, message: 'No active check-in found for today' });
-    }
-
-    let breakMinutes = attendance.breakMinutes || 0;
-    let lunchMinutes = attendance.lunchMinutes || 0;
-    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
-
-    // If same pause type is already active, return it idempotently
-    if (attendance.activePauseType === rawType && attendance.activePauseStart) {
-      return res.json({ success: true, attendance });
-    }
-
-    // Close any different active pause before starting the new one
-    if (attendance.activePauseType && attendance.activePauseStart) {
-      const prevSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
-      const prevMin = Math.max(1, Math.round(prevSec / 60));
-      if (attendance.activePauseType === 'BREAK') breakMinutes += prevMin;
-      else if (attendance.activePauseType === 'LUNCH') lunchMinutes += prevMin;
-
-      const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime);
-      if (openIdx >= 0) {
-        const realIdx = pauseLogs.length - 1 - openIdx;
-        pauseLogs[realIdx] = {
-          ...pauseLogs[realIdx],
-          endTime: now.toISOString(),
-          durationSeconds: prevSec,
-          durationMinutes: prevMin,
-        };
-      }
-    }
-
-    pauseLogs.push({
-      type: rawType,
-      startTime: now.toISOString(),
-      endTime: null,
-      durationSeconds: 0,
-      durationMinutes: 0,
-    });
-
-    const updated = await prisma.attendance.update({
-      where: { id: attendance.id },
-      data: {
-        activePauseType: rawType,
-        activePauseStart: now,
-        breakMinutes,
-        lunchMinutes,
-        pauseLogs,
-      },
-    });
-
-    return res.json({ success: true, attendance: updated });
-  } catch (error: any) {
-    console.error('Start pause error:', error);
-    return res.status(500).json({ success: false, message: error.message });
-  }
-}
-
-export async function endPause(req: AuthRequest, res: Response) {
-  try {
-    const employeeId = req.body?.employeeId ? String(req.body.employeeId) : await resolveEmployeeIdForUser(req);
-    if (!employeeId) {
-      return res.status(400).json({ success: false, message: 'Employee record not found' });
-    }
-
-    const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId,
-        date: todayDateOnly,
-        checkInTime: { not: null },
-      },
-      orderBy: { checkInTime: 'desc' },
-    });
-
-    if (!attendance) {
-      return res.status(400).json({ success: false, message: 'No attendance record found for today' });
-    }
-
-    if (!attendance.activePauseType || !attendance.activePauseStart) {
-      return res.json({ success: true, attendance, elapsedSeconds: 0, elapsedMinutes: 0 });
-    }
-
-    const elapsedSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
-    const elapsedMin = Math.max(1, Math.round(elapsedSec / 60));
-
-    let breakMinutes = attendance.breakMinutes || 0;
-    let lunchMinutes = attendance.lunchMinutes || 0;
-    if (attendance.activePauseType === 'BREAK') breakMinutes += elapsedMin;
-    else if (attendance.activePauseType === 'LUNCH') lunchMinutes += elapsedMin;
-
-    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
-    const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime);
-    if (openIdx >= 0) {
-      const realIdx = pauseLogs.length - 1 - openIdx;
-      pauseLogs[realIdx] = {
-        ...pauseLogs[realIdx],
-        endTime: now.toISOString(),
-        durationSeconds: elapsedSec,
-        durationMinutes: elapsedMin,
-      };
-    } else {
-      pauseLogs.push({
-        type: attendance.activePauseType,
-        startTime: new Date(attendance.activePauseStart).toISOString(),
-        endTime: now.toISOString(),
-        durationSeconds: elapsedSec,
-        durationMinutes: elapsedMin,
-      });
-    }
-
-    const updated = await prisma.attendance.update({
-      where: { id: attendance.id },
-      data: {
-        activePauseType: null,
-        activePauseStart: null,
-        breakMinutes,
-        lunchMinutes,
-        pauseLogs,
-      },
-    });
-
-    return res.json({
-      success: true,
-      attendance: updated,
-      elapsedSeconds: elapsedSec,
-      elapsedMinutes: elapsedMin,
-    });
-  } catch (error: any) {
-    console.error('End pause error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }
@@ -1449,6 +1290,136 @@ export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
     });
   } catch (error: any) {
     console.error('Reject check-in request error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Toggle Break / Lunch pause on today's active Attendance record and persist
+ * exact start/end timestamps + cumulative minutes to the database.
+ */
+export async function togglePause(req: AuthRequest, res: Response) {
+  try {
+    const rawType = String(req.body?.type || '').toUpperCase();
+    if (rawType !== 'BREAK' && rawType !== 'LUNCH') {
+      return res.status(400).json({ success: false, message: 'Pause type must be BREAK or LUNCH' });
+    }
+
+    let employeeId = req.body?.employeeId ? String(req.body.employeeId) : req.user?.employeeId;
+    if (!employeeId && req.user?.id) {
+      const emp = await prisma.employee.findFirst({
+        where: { userId: req.user.id },
+        select: { id: true },
+      });
+      employeeId = emp?.id;
+    }
+
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Employee profile not found' });
+    }
+
+    const now = new Date();
+    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+
+    const attendance = await prisma.attendance.findFirst({
+      where: {
+        employeeId: String(employeeId),
+        date: todayDateOnly,
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+      orderBy: { checkInTime: 'desc' },
+    });
+
+    if (!attendance) {
+      return res.status(400).json({
+        success: false,
+        message: 'No active check-in found for today',
+      });
+    }
+
+    let breakMinutes = (attendance as any).breakMinutes || 0;
+    let lunchMinutes = (attendance as any).lunchMinutes || 0;
+    let activePauseType: string | null = (attendance as any).activePauseType || null;
+    let activePauseStart: Date | null = (attendance as any).activePauseStart
+      ? new Date((attendance as any).activePauseStart)
+      : null;
+    const pauseLogs: any[] = Array.isArray((attendance as any).pauseLogs)
+      ? [...((attendance as any).pauseLogs as any[])]
+      : [];
+
+    const closeOpenPause = (endedType: string, start: Date) => {
+      const secs = Math.max(1, Math.round((now.getTime() - start.getTime()) / 1000));
+      const mins = Math.max(1, Math.round(secs / 60));
+      if (endedType === 'BREAK') {
+        breakMinutes += mins;
+      } else {
+        lunchMinutes += mins;
+      }
+      const openIdx = pauseLogs.findIndex((p) => !p.endTime);
+      if (openIdx >= 0) {
+        pauseLogs[openIdx] = {
+          ...pauseLogs[openIdx],
+          endTime: now.toISOString(),
+          durationMinutes: mins,
+          durationSeconds: secs,
+        };
+      } else {
+        pauseLogs.push({
+          type: endedType,
+          startTime: start.toISOString(),
+          endTime: now.toISOString(),
+          durationMinutes: mins,
+          durationSeconds: secs,
+        });
+      }
+      return { mins, secs };
+    };
+
+    let action: 'STARTED' | 'ENDED' = 'STARTED';
+    let endedMinutes = 0;
+
+    if (activePauseType === rawType && activePauseStart) {
+      const { mins } = closeOpenPause(rawType, activePauseStart);
+      endedMinutes = mins;
+      activePauseType = null;
+      activePauseStart = null;
+      action = 'ENDED';
+    } else {
+      if (activePauseType && activePauseStart) {
+        closeOpenPause(activePauseType, activePauseStart);
+      }
+      activePauseType = rawType;
+      activePauseStart = now;
+      pauseLogs.push({
+        type: rawType,
+        startTime: now.toISOString(),
+        endTime: null,
+        durationMinutes: 0,
+        durationSeconds: 0,
+      });
+      action = 'STARTED';
+    }
+
+    const updated = await prisma.attendance.update({
+      where: { id: attendance.id },
+      data: {
+        breakMinutes,
+        lunchMinutes,
+        activePauseType,
+        activePauseStart,
+        pauseLogs: pauseLogs as any,
+      },
+    });
+
+    return res.json({
+      success: true,
+      action,
+      endedMinutes,
+      attendance: updated,
+    });
+  } catch (error: any) {
+    console.error('Toggle pause error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }

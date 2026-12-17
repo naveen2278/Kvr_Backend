@@ -325,7 +325,7 @@ model Attendance {
   workDurationMinutes Int?      @default(0)
   breakMinutes        Int       @default(0)
   lunchMinutes        Int       @default(0)
-  activePauseType     String?   // BREAK | LUNCH | null
+  activePauseType     String?   // BREAK, LUNCH, or null
   activePauseStart    DateTime?
   pauseLogs           Json?     // [{ type, startTime, endTime, durationMinutes, durationSeconds }]
   isLateArrival       Boolean   @default(false)
