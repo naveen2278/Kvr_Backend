@@ -1380,8 +1380,8 @@ export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
 export async function togglePause(req: AuthRequest, res: Response) {
   try {
     const rawType = String(req.body?.type || '').toUpperCase();
-    if (rawType !== 'BREAK' && rawType !== 'LUNCH' && rawType !== 'PASS') {
-      return res.status(400).json({ success: false, message: 'Pause type must be BREAK, LUNCH, or PASS' });
+    if (rawType !== 'BREAK' && rawType !== 'LUNCH' && rawType !== 'PASS' && rawType !== 'PAUSE') {
+      return res.status(400).json({ success: false, message: 'Pause type must be BREAK, LUNCH, PAUSE, or PASS' });
     }
 
     let employeeId = req.body?.employeeId ? String(req.body.employeeId) : req.user?.employeeId;
