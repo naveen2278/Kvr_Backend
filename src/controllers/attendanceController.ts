@@ -558,6 +558,31 @@ export async function checkOut(req: AuthRequest, res: Response) {
       }
     }
 
+    // For Supervisors assigned to multiple shops, ensure all assigned shops are completed before final check-out
+    if (req.user?.role === 'SUPERVISOR' && req.user?.supervisorId) {
+      const assigned = await prisma.supervisorShop.findMany({
+        where: { supervisorId: req.user.supervisorId },
+        include: { shop: { select: { id: true, name: true } } },
+      });
+      if (assigned.length > 1) {
+        const visitedSet = new Set<string>(
+          Array.isArray((attendance as any).visitedShopIds) ? (attendance as any).visitedShopIds : []
+        );
+        if (attendance.shopId) visitedSet.add(attendance.shopId);
+        const remaining = assigned.filter((a) => !visitedSet.has(a.shopId));
+        if (remaining.length > 0) {
+          return res.status(400).json({
+            success: false,
+            code: 'SHOPS_REMAINING',
+            remainingShops: remaining.map((r) => r.shop?.name).filter(Boolean),
+            message: `Complete all assigned shops before checking out. Remaining: ${remaining
+              .map((r) => r.shop?.name || 'Shop')
+              .join(', ')}`,
+          });
+        }
+      }
+    }
+
     // Calculate duration in minutes
     const diffMs = now.getTime() - new Date(attendance.checkInTime).getTime();
     const durationMinutes = Math.max(1, Math.round(diffMs / (1000 * 60)));
@@ -737,6 +762,61 @@ function canUserActOnRequest(
 }
 
 /**
+ * Builds the Prisma `employee` filter according to the caller's role & reporting hierarchy.
+ * Returns `{ empty: true }` when the caller has no linked supervisor profile.
+ */
+function buildRoleScopedEmployeeFilter(actor: NonNullable<AuthRequest['user']>): {
+  empty?: boolean;
+  employeeWhere?: any;
+} {
+  if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
+    return {};
+  }
+  if (actor.role === 'HR') {
+    return {
+      employeeWhere: {
+        user: {
+          role: { name: 'MANAGER' },
+          OR: [{ hrUserId: actor.id }, { hrUserId: null }],
+        },
+      },
+    };
+  }
+  if (actor.role === 'MANAGER') {
+    return {
+      employeeWhere: {
+        AND: [
+          {
+            user: {
+              role: { name: { in: ['SUPERVISOR', 'EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
+            },
+          },
+          {
+            OR: [
+              { managerUserId: actor.id },
+              { supervisor: { managerUserId: actor.id } },
+              { user: { supervisor: { managerUserId: actor.id } } },
+            ],
+          },
+        ],
+      },
+    };
+  }
+  if (actor.role === 'SUPERVISOR') {
+    if (!actor.supervisorId) return { empty: true };
+    return {
+      employeeWhere: {
+        supervisorId: actor.supervisorId,
+        user: {
+          role: { name: { in: ['EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
+        },
+      },
+    };
+  }
+  return { employeeWhere: { userId: actor.id } };
+}
+
+/**
  * Role-based Late Log Visibility:
  * - SUPER_ADMIN / ADMIN: All late logs (HR, Managers, Supervisors, Employees)
  * - HR: Only Managers' late logs
@@ -765,48 +845,12 @@ export async function getLateLogs(req: AuthRequest, res: Response) {
       };
     }
 
-    if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
-      // Full visibility across HR, Managers, Supervisors, and Employees
-    } else if (actor.role === 'HR') {
-      // HR can view ONLY Managers' late logs
-      where.employee = {
-        user: {
-          role: { name: 'MANAGER' },
-          OR: [{ hrUserId: actor.id }, { hrUserId: null }],
-        },
-      };
-    } else if (actor.role === 'MANAGER') {
-      // Manager can view ONLY their assigned Supervisors' and Employees' late logs
-      where.employee = {
-        AND: [
-          {
-            user: {
-              role: { name: { in: ['SUPERVISOR', 'EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
-            },
-          },
-          {
-            OR: [
-              { managerUserId: actor.id },
-              { supervisor: { managerUserId: actor.id } },
-              { user: { supervisor: { managerUserId: actor.id } } },
-            ],
-          },
-        ],
-      };
-    } else if (actor.role === 'SUPERVISOR') {
-      // Supervisor can view ONLY their assigned Employees' late logs
-      if (!actor.supervisorId) {
-        return res.json({ success: true, count: 0, attendances: [] });
-      }
-      where.employee = {
-        supervisorId: actor.supervisorId,
-        user: {
-          role: { name: { in: ['EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
-        },
-      };
-    } else {
-      // Employee / Marketing Executive can view ONLY their own late logs
-      where.employee = { userId: actor.id };
+    const scoped = buildRoleScopedEmployeeFilter(actor);
+    if (scoped.empty) {
+      return res.json({ success: true, count: 0, attendances: [] });
+    }
+    if (scoped.employeeWhere) {
+      where.employee = scoped.employeeWhere;
     }
 
     const attendances = await prisma.attendance.findMany({
@@ -833,6 +877,70 @@ export async function getLateLogs(req: AuthRequest, res: Response) {
     return res.json({ success: true, count: attendances.length, attendances });
   } catch (error: any) {
     console.error('getLateLogs error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Role-based Break & Lunch Log Visibility (same hierarchy as Late Logs).
+ */
+export async function getPauseLogs(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const { date, startDate, endDate } = req.query;
+    const where: any = {
+      OR: [
+        { breakMinutes: { gt: 0 } },
+        { lunchMinutes: { gt: 0 } },
+        { activePauseType: { not: null } },
+      ],
+    };
+
+    if (date) {
+      where.date = new Date(String(date));
+    } else if (startDate && endDate) {
+      where.date = {
+        gte: new Date(String(startDate)),
+        lte: new Date(String(endDate)),
+      };
+    }
+
+    const scoped = buildRoleScopedEmployeeFilter(actor);
+    if (scoped.empty) {
+      return res.json({ success: true, count: 0, attendances: [] });
+    }
+    if (scoped.employeeWhere) {
+      where.employee = scoped.employeeWhere;
+    }
+
+    const attendances = await prisma.attendance.findMany({
+      where,
+      include: {
+        employee: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                avatarUrl: true,
+                role: { select: { name: true, displayName: true } },
+              },
+            },
+          },
+        },
+        shop: true,
+        shift: true,
+      },
+      orderBy: [{ date: 'desc' }, { checkInTime: 'desc' }],
+      take: 200,
+    });
+
+    return res.json({ success: true, count: attendances.length, attendances });
+  } catch (error: any) {
+    console.error('getPauseLogs error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }
@@ -1501,6 +1609,250 @@ export async function togglePause(req: AuthRequest, res: Response) {
     });
   } catch (error: any) {
     console.error('Toggle pause error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Supervisor Pause + Shop Work Report -> notifies assigned Manager, marks shop visited,
+ * and pauses the supervisor's shift so they can move to the next assigned shop.
+ */
+export async function supervisorPauseWithReport(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const { shopId, report, employeeId: bodyEmpId } = req.body;
+    const trimmedReport = String(report || '').trim();
+    if (!shopId || trimmedReport.length < 3) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select the completed shop and enter your work report before pausing.',
+      });
+    }
+
+    let employeeId = bodyEmpId ? String(bodyEmpId) : actor.employeeId;
+    if (!employeeId) {
+      const emp = await prisma.employee.findFirst({ where: { userId: actor.id }, select: { id: true } });
+      employeeId = emp?.id;
+    }
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Employee profile not found' });
+    }
+
+    const now = new Date();
+    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+
+    const attendance = await prisma.attendance.findFirst({
+      where: {
+        employeeId: String(employeeId),
+        date: todayDateOnly,
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+      orderBy: { checkInTime: 'desc' },
+    });
+
+    if (!attendance) {
+      return res.status(400).json({
+        success: false,
+        message: 'No active check-in found for today',
+      });
+    }
+
+    const [shop, supervisor] = await Promise.all([
+      prisma.shop.findUnique({ where: { id: String(shopId) }, select: { id: true, name: true } }),
+      actor.supervisorId
+        ? prisma.supervisor.findUnique({
+            where: { id: actor.supervisorId },
+            select: { fullName: true, managerUserId: true },
+          })
+        : prisma.supervisor.findFirst({
+            where: { userId: actor.id },
+            select: { fullName: true, managerUserId: true },
+          }),
+    ]);
+
+    if (!shop) {
+      return res.status(404).json({ success: false, message: 'Selected shop not found' });
+    }
+
+    const visitedSet = new Set<string>(
+      Array.isArray((attendance as any).visitedShopIds) ? (attendance as any).visitedShopIds : []
+    );
+    visitedSet.add(shop.id);
+
+    const reports: any[] = Array.isArray((attendance as any).shopReports)
+      ? [...((attendance as any).shopReports as any[])]
+      : [];
+    reports.push({
+      shopId: shop.id,
+      shopName: shop.name,
+      report: trimmedReport,
+      submittedAt: now.toISOString(),
+    });
+
+    const pauseLogs: any[] = Array.isArray((attendance as any).pauseLogs)
+      ? [...((attendance as any).pauseLogs as any[])]
+      : [];
+    pauseLogs.push({
+      type: 'PAUSE',
+      shopId: shop.id,
+      shopName: shop.name,
+      report: trimmedReport,
+      startTime: now.toISOString(),
+      endTime: null,
+      durationMinutes: 0,
+      durationSeconds: 0,
+    });
+
+    const updated = await prisma.attendance.update({
+      where: { id: attendance.id },
+      data: {
+        activePauseType: 'PAUSE',
+        activePauseStart: now,
+        visitedShopIds: Array.from(visitedSet),
+        shopReports: reports as any,
+        pauseLogs: pauseLogs as any,
+      },
+      include: { shop: true, shift: true },
+    });
+
+    // Forward the shop completion report to the assigned Manager
+    if (supervisor?.managerUserId) {
+      await prisma.notification.create({
+        data: {
+          userId: supervisor.managerUserId,
+          title: `Shop Report · ${shop.name}`,
+          message: `${supervisor.fullName || actor.name} completed ${shop.name} and paused duty. Report: "${trimmedReport}"`,
+          type: 'SHOP_REPORT',
+          isRead: false,
+        },
+      });
+    }
+
+    return res.json({
+      success: true,
+      message: `Report sent to Manager. Duty paused at ${shop.name}.`,
+      attendance: updated,
+      managerNotified: Boolean(supervisor?.managerUserId),
+    });
+  } catch (error: any) {
+    console.error('supervisorPauseWithReport error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Supervisor Start / Unpause at the next assigned shop after verifying GPS geofence.
+ */
+export async function supervisorUnpauseAtShop(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const { shopId, latitude, longitude, employeeId: bodyEmpId } = req.body;
+    if (!shopId || latitude === undefined || longitude === undefined) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select a shop and enable GPS location to resume duty.',
+      });
+    }
+
+    let employeeId = bodyEmpId ? String(bodyEmpId) : actor.employeeId;
+    if (!employeeId) {
+      const emp = await prisma.employee.findFirst({ where: { userId: actor.id }, select: { id: true } });
+      employeeId = emp?.id;
+    }
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Employee profile not found' });
+    }
+
+    const shop = await prisma.shop.findUnique({ where: { id: String(shopId) } });
+    if (!shop) {
+      return res.status(404).json({ success: false, message: 'Selected shop not found' });
+    }
+
+    const geoCheck = validateGeofence(
+      parseFloat(latitude),
+      parseFloat(longitude),
+      shop.latitude,
+      shop.longitude,
+      shop.geofenceRadius
+    );
+
+    if (!geoCheck.isWithin) {
+      return res.status(400).json({
+        success: false,
+        code: 'WRONG_SHOP_LOCATION',
+        distanceMeters: geoCheck.distance,
+        geofenceRadius: shop.geofenceRadius,
+        message: `You are ${geoCheck.distance}m away from ${shop.name} (allowed ${shop.geofenceRadius}m). Move to ${shop.name} or select the proper shop at your current location.`,
+      });
+    }
+
+    const now = new Date();
+    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+
+    const attendance = await prisma.attendance.findFirst({
+      where: {
+        employeeId: String(employeeId),
+        date: todayDateOnly,
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+      orderBy: { checkInTime: 'desc' },
+    });
+
+    if (!attendance) {
+      return res.status(400).json({
+        success: false,
+        message: 'No active check-in found for today',
+      });
+    }
+
+    const pauseLogs: any[] = Array.isArray((attendance as any).pauseLogs)
+      ? [...((attendance as any).pauseLogs as any[])]
+      : [];
+    const openIdx = pauseLogs.findIndex((p) => !p.endTime);
+    if (openIdx >= 0) {
+      const pStart = new Date(pauseLogs[openIdx].startTime || now);
+      const secs = Math.max(1, Math.round((now.getTime() - pStart.getTime()) / 1000));
+      const mins = Math.max(1, Math.round(secs / 60));
+      pauseLogs[openIdx] = {
+        ...pauseLogs[openIdx],
+        endTime: now.toISOString(),
+        resumedShopId: shop.id,
+        resumedShopName: shop.name,
+        durationMinutes: mins,
+        durationSeconds: secs,
+      };
+    }
+
+    const updated = await prisma.attendance.update({
+      where: { id: attendance.id },
+      data: {
+        shopId: shop.id,
+        activePauseType: null,
+        activePauseStart: null,
+        pauseLogs: pauseLogs as any,
+      },
+      include: { shop: true, shift: true },
+    });
+
+    return res.json({
+      success: true,
+      message: `Duty resumed at ${shop.name} (${geoCheck.distance}m inside geofence).`,
+      distanceMeters: geoCheck.distance,
+      attendance: updated,
+      shop,
+    });
+  } catch (error: any) {
+    console.error('supervisorUnpauseAtShop error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }
