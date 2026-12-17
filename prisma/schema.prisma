@@ -323,6 +323,11 @@ model Attendance {
   checkOutDistance    Float?
   status              String    @default("PENDING") // PRESENT, ABSENT, LATE, HALF_DAY, ON_LEAVE, INVALID_LOCATION, PENDING
   workDurationMinutes Int?      @default(0)
+  breakMinutes        Int       @default(0)
+  lunchMinutes        Int       @default(0)
+  activePauseType     String?   // BREAK | LUNCH | null
+  activePauseStart    DateTime?
+  pauseLogs           Json?     // [{ type, startTime, endTime, durationMinutes, durationSeconds }]
   isLateArrival       Boolean   @default(false)
   isEarlyDeparture    Boolean   @default(false)
   remarks             String?
@@ -340,23 +345,32 @@ model Attendance {
 }
 
 model CheckInApprovalRequest {
-  id           String    @id @default(auto()) @map("_id") @db.ObjectId
-  attendanceId String    @db.ObjectId
-  employeeId   String    @db.ObjectId
-  userId       String    @db.ObjectId
-  reason       String
-  status       String    @default("PENDING") // PENDING, APPROVED, REJECTED
-  adminRemarks String?
-  reviewedById String?   @db.ObjectId
-  reviewedAt   DateTime?
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  id                   String    @id @default(auto()) @map("_id") @db.ObjectId
+  attendanceId         String    @db.ObjectId
+  employeeId           String    @db.ObjectId
+  userId               String    @db.ObjectId
+  requestType          String    @default("LATE_CHECKIN") // LATE_CHECKIN, RE_CHECKIN
+  requesterRole        String?   // HR, MANAGER, SUPERVISOR, EMPLOYEE, MARKETING_EXECUTIVE
+  reason               String
+  status               String    @default("PENDING") // PENDING, APPROVED, REJECTED
+  currentStage         String    @default("SUPER_ADMIN") // SUPERVISOR, MANAGER, HR, SUPER_ADMIN, COMPLETED, REJECTED
+  currentApproverId    String?   @db.ObjectId
+  supervisorApproverId String?   @db.ObjectId
+  managerApproverId    String?   @db.ObjectId
+  hrApproverId         String?   @db.ObjectId
+  approvalHistory      Json?     // [{ stage, approverId, approverName, approverRole, action, comments, timestamp }]
+  adminRemarks         String?
+  reviewedById         String?   @db.ObjectId
+  reviewedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
   attendance Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
   employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@index([status, createdAt])
   @@index([employeeId, status])
+  @@index([currentStage, status])
 }
 
 model AttendanceLocation {

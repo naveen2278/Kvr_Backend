@@ -48,11 +48,12 @@ export async function getDashboardStats(req: AuthRequest, res: Response) {
       prisma.supervisor.count({ where: { status: 'ACTIVE' } }),
       prisma.attendance.findMany({
         where: { date: todayDateOnly },
-        include: { employee: true },
+        select: { status: true },
       }),
       prisma.leaveRequest.count({ where: { status: 'PENDING' } }),
       prisma.marketingVisit.findMany({
         where: { scheduledDate: todayDateOnly },
+        select: { status: true, isDelayed: true },
       }),
       prisma.attendanceLocation.count({
         where: { status: 'REJECTED' },
@@ -90,25 +91,47 @@ export async function getDashboardStats(req: AuthRequest, res: Response) {
 
 export async function getDashboardCharts(req: AuthRequest, res: Response) {
   try {
-    // 1. Weekly Attendance trend (last 7 days)
+    // 1. Weekly Attendance trend (last 7 days) — single range query instead of 7 sequential DB round-trips
     const today = new Date();
+    const todayEnd = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 23, 59, 59, 999);
+    const startDay = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6);
+
+    const weekAttendances = await prisma.attendance.findMany({
+      where: {
+        date: { gte: startDay, lte: todayEnd },
+      },
+      select: {
+        date: true,
+        status: true,
+        isLateArrival: true,
+      },
+    });
+
+    const byDateKey = new Map<string, { present: number; late: number; onLeave: number }>();
+    for (const a of weekAttendances) {
+      const key = new Date(a.date).toISOString().split('T')[0];
+      const bucket = byDateKey.get(key) || { present: 0, late: 0, onLeave: 0 };
+      if (a.status === 'PRESENT') bucket.present += 1;
+      if (a.isLateArrival) bucket.late += 1;
+      if (a.status === 'ON_LEAVE') bucket.onLeave += 1;
+      byDateKey.set(key, bucket);
+    }
+
     const daysData = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date(today);
       d.setDate(today.getDate() - i);
       const dateOnly = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-
-      const attendances = await prisma.attendance.findMany({
-        where: { date: dateOnly },
-      });
+      const dateKey = dateOnly.toISOString().split('T')[0];
+      const counts = byDateKey.get(dateKey) || { present: 0, late: 0, onLeave: 0 };
 
       const dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
       daysData.push({
-        date: dateOnly.toISOString().split('T')[0],
+        date: dateKey,
         day: dayName,
-        present: attendances.filter((a) => a.status === 'PRESENT').length,
-        late: attendances.filter((a) => a.isLateArrival).length,
-        onLeave: attendances.filter((a) => a.status === 'ON_LEAVE').length,
+        present: counts.present,
+        late: counts.late,
+        onLeave: counts.onLeave,
       });
     }
 

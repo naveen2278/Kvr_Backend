@@ -495,6 +495,28 @@ export async function checkOut(req: AuthRequest, res: Response) {
       distance = geoCheck.distance;
     }
 
+    // Auto-close any active Break/Lunch pause on Check-Out
+    let breakMinutes = attendance.breakMinutes || 0;
+    let lunchMinutes = attendance.lunchMinutes || 0;
+    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
+    if (attendance.activePauseType && attendance.activePauseStart) {
+      const pauseElapsedSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
+      const pauseElapsedMin = Math.max(1, Math.round(pauseElapsedSec / 60));
+      if (attendance.activePauseType === 'BREAK') breakMinutes += pauseElapsedMin;
+      else if (attendance.activePauseType === 'LUNCH') lunchMinutes += pauseElapsedMin;
+
+      const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime && p.type === attendance.activePauseType);
+      if (openIdx >= 0) {
+        const realIdx = pauseLogs.length - 1 - openIdx;
+        pauseLogs[realIdx] = {
+          ...pauseLogs[realIdx],
+          endTime: now.toISOString(),
+          durationSeconds: pauseElapsedSec,
+          durationMinutes: pauseElapsedMin,
+        };
+      }
+    }
+
     const updated = await prisma.attendance.update({
       where: { id: attendance.id },
       data: {
@@ -504,6 +526,11 @@ export async function checkOut(req: AuthRequest, res: Response) {
         checkOutAccuracy: accuracy ? parseFloat(accuracy) : null,
         checkOutDistance: distance,
         workDurationMinutes: durationMinutes,
+        breakMinutes,
+        lunchMinutes,
+        activePauseType: null,
+        activePauseStart: null,
+        pauseLogs,
       },
       include: { employee: true, shop: true, shift: true },
     });
@@ -524,6 +551,177 @@ export async function checkOut(req: AuthRequest, res: Response) {
     });
   } catch (error: any) {
     console.error('Check-out error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+async function resolveEmployeeIdForUser(req: AuthRequest): Promise<string | null> {
+  if (req.user?.employeeId) return req.user.employeeId;
+  if (req.user?.id) {
+    const emp = await prisma.employee.findFirst({
+      where: { userId: req.user.id },
+      select: { id: true },
+    });
+    if (emp) return emp.id;
+  }
+  return null;
+}
+
+export async function startPause(req: AuthRequest, res: Response) {
+  try {
+    const rawType = String(req.body?.type || '').toUpperCase();
+    if (rawType !== 'BREAK' && rawType !== 'LUNCH') {
+      return res.status(400).json({ success: false, message: 'Pause type must be BREAK or LUNCH' });
+    }
+
+    const employeeId = req.body?.employeeId ? String(req.body.employeeId) : await resolveEmployeeIdForUser(req);
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Employee record not found' });
+    }
+
+    const now = new Date();
+    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+    const attendance = await prisma.attendance.findFirst({
+      where: {
+        employeeId,
+        date: todayDateOnly,
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+      orderBy: { checkInTime: 'desc' },
+    });
+
+    if (!attendance) {
+      return res.status(400).json({ success: false, message: 'No active check-in found for today' });
+    }
+
+    let breakMinutes = attendance.breakMinutes || 0;
+    let lunchMinutes = attendance.lunchMinutes || 0;
+    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
+
+    // If same pause type is already active, return it idempotently
+    if (attendance.activePauseType === rawType && attendance.activePauseStart) {
+      return res.json({ success: true, attendance });
+    }
+
+    // Close any different active pause before starting the new one
+    if (attendance.activePauseType && attendance.activePauseStart) {
+      const prevSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
+      const prevMin = Math.max(1, Math.round(prevSec / 60));
+      if (attendance.activePauseType === 'BREAK') breakMinutes += prevMin;
+      else if (attendance.activePauseType === 'LUNCH') lunchMinutes += prevMin;
+
+      const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime);
+      if (openIdx >= 0) {
+        const realIdx = pauseLogs.length - 1 - openIdx;
+        pauseLogs[realIdx] = {
+          ...pauseLogs[realIdx],
+          endTime: now.toISOString(),
+          durationSeconds: prevSec,
+          durationMinutes: prevMin,
+        };
+      }
+    }
+
+    pauseLogs.push({
+      type: rawType,
+      startTime: now.toISOString(),
+      endTime: null,
+      durationSeconds: 0,
+      durationMinutes: 0,
+    });
+
+    const updated = await prisma.attendance.update({
+      where: { id: attendance.id },
+      data: {
+        activePauseType: rawType,
+        activePauseStart: now,
+        breakMinutes,
+        lunchMinutes,
+        pauseLogs,
+      },
+    });
+
+    return res.json({ success: true, attendance: updated });
+  } catch (error: any) {
+    console.error('Start pause error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function endPause(req: AuthRequest, res: Response) {
+  try {
+    const employeeId = req.body?.employeeId ? String(req.body.employeeId) : await resolveEmployeeIdForUser(req);
+    if (!employeeId) {
+      return res.status(400).json({ success: false, message: 'Employee record not found' });
+    }
+
+    const now = new Date();
+    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+    const attendance = await prisma.attendance.findFirst({
+      where: {
+        employeeId,
+        date: todayDateOnly,
+        checkInTime: { not: null },
+      },
+      orderBy: { checkInTime: 'desc' },
+    });
+
+    if (!attendance) {
+      return res.status(400).json({ success: false, message: 'No attendance record found for today' });
+    }
+
+    if (!attendance.activePauseType || !attendance.activePauseStart) {
+      return res.json({ success: true, attendance, elapsedSeconds: 0, elapsedMinutes: 0 });
+    }
+
+    const elapsedSec = Math.max(1, Math.round((now.getTime() - new Date(attendance.activePauseStart).getTime()) / 1000));
+    const elapsedMin = Math.max(1, Math.round(elapsedSec / 60));
+
+    let breakMinutes = attendance.breakMinutes || 0;
+    let lunchMinutes = attendance.lunchMinutes || 0;
+    if (attendance.activePauseType === 'BREAK') breakMinutes += elapsedMin;
+    else if (attendance.activePauseType === 'LUNCH') lunchMinutes += elapsedMin;
+
+    const pauseLogs: any[] = Array.isArray(attendance.pauseLogs) ? [...(attendance.pauseLogs as any[])] : [];
+    const openIdx = [...pauseLogs].reverse().findIndex((p) => !p.endTime);
+    if (openIdx >= 0) {
+      const realIdx = pauseLogs.length - 1 - openIdx;
+      pauseLogs[realIdx] = {
+        ...pauseLogs[realIdx],
+        endTime: now.toISOString(),
+        durationSeconds: elapsedSec,
+        durationMinutes: elapsedMin,
+      };
+    } else {
+      pauseLogs.push({
+        type: attendance.activePauseType,
+        startTime: new Date(attendance.activePauseStart).toISOString(),
+        endTime: now.toISOString(),
+        durationSeconds: elapsedSec,
+        durationMinutes: elapsedMin,
+      });
+    }
+
+    const updated = await prisma.attendance.update({
+      where: { id: attendance.id },
+      data: {
+        activePauseType: null,
+        activePauseStart: null,
+        breakMinutes,
+        lunchMinutes,
+        pauseLogs,
+      },
+    });
+
+    return res.json({
+      success: true,
+      attendance: updated,
+      elapsedSeconds: elapsedSec,
+      elapsedMinutes: elapsedMin,
+    });
+  } catch (error: any) {
+    console.error('End pause error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 }
@@ -563,32 +761,202 @@ export async function validateGPS(req: AuthRequest, res: Response) {
   }
 }
 
+interface ApprovalHistoryEntry {
+  stage: string;
+  approverId: string;
+  approverName: string;
+  approverRole: string;
+  action: 'APPROVED' | 'REJECTED';
+  comments: string | null;
+  timestamp: string;
+}
+
+function getHistoryArray(raw: any): ApprovalHistoryEntry[] {
+  return Array.isArray(raw) ? (raw as ApprovalHistoryEntry[]) : [];
+}
+
+function canUserActOnRequest(
+  actor: { id: string; role: string } | undefined,
+  reqRow: {
+    userId: string;
+    status: string;
+    currentStage: string;
+    currentApproverId?: string | null;
+    supervisorApproverId?: string | null;
+    managerApproverId?: string | null;
+    hrApproverId?: string | null;
+  }
+): boolean {
+  if (!actor) return false;
+  if (reqRow.status !== 'PENDING') return false;
+  // Never allow self-approval / self-rejection
+  if (reqRow.userId === actor.id) return false;
+
+  const role = actor.role;
+  const stage = reqRow.currentStage;
+
+  if (stage === 'SUPER_ADMIN') {
+    return role === 'SUPER_ADMIN' || role === 'ADMIN';
+  }
+  if (stage === 'HR') {
+    if (role !== 'HR') return false;
+    const targetHr = reqRow.currentApproverId || reqRow.hrApproverId;
+    return !targetHr || targetHr === actor.id;
+  }
+  if (stage === 'MANAGER') {
+    if (role !== 'MANAGER') return false;
+    const targetMgr = reqRow.currentApproverId || reqRow.managerApproverId;
+    return !targetMgr || targetMgr === actor.id;
+  }
+  if (stage === 'SUPERVISOR') {
+    if (role !== 'SUPERVISOR') return false;
+    const targetSup = reqRow.currentApproverId || reqRow.supervisorApproverId;
+    return !targetSup || targetSup === actor.id;
+  }
+  return false;
+}
+
 /**
- * Request Check-In Approval (Re-Check-In) when HR accidentally clicks Check-Out during duty hours
+ * Role-based Late Log Visibility:
+ * - SUPER_ADMIN / ADMIN: All late logs (HR, Managers, Supervisors, Employees)
+ * - HR: Only Managers' late logs
+ * - MANAGER: Only their assigned Supervisors' and Employees' late logs
+ * - SUPERVISOR: Only their assigned Employees' late logs
+ * - EMPLOYEE / MARKETING_EXECUTIVE: Only their own late logs
+ */
+export async function getLateLogs(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
+    const { date, startDate, endDate } = req.query;
+    const where: any = {
+      OR: [{ isLateArrival: true }, { status: 'LATE' }],
+    };
+
+    if (date) {
+      where.date = new Date(String(date));
+    } else if (startDate && endDate) {
+      where.date = {
+        gte: new Date(String(startDate)),
+        lte: new Date(String(endDate)),
+      };
+    }
+
+    if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
+      // Full visibility across HR, Managers, Supervisors, and Employees
+    } else if (actor.role === 'HR') {
+      // HR can view ONLY Managers' late logs
+      where.employee = {
+        user: {
+          role: { name: 'MANAGER' },
+          OR: [{ hrUserId: actor.id }, { hrUserId: null }],
+        },
+      };
+    } else if (actor.role === 'MANAGER') {
+      // Manager can view ONLY their assigned Supervisors' and Employees' late logs
+      where.employee = {
+        AND: [
+          {
+            user: {
+              role: { name: { in: ['SUPERVISOR', 'EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
+            },
+          },
+          {
+            OR: [
+              { managerUserId: actor.id },
+              { supervisor: { managerUserId: actor.id } },
+              { user: { supervisor: { managerUserId: actor.id } } },
+            ],
+          },
+        ],
+      };
+    } else if (actor.role === 'SUPERVISOR') {
+      // Supervisor can view ONLY their assigned Employees' late logs
+      if (!actor.supervisorId) {
+        return res.json({ success: true, count: 0, attendances: [] });
+      }
+      where.employee = {
+        supervisorId: actor.supervisorId,
+        user: {
+          role: { name: { in: ['EMPLOYEE', 'MARKETING_EXECUTIVE'] } },
+        },
+      };
+    } else {
+      // Employee / Marketing Executive can view ONLY their own late logs
+      where.employee = { userId: actor.id };
+    }
+
+    const attendances = await prisma.attendance.findMany({
+      where,
+      include: {
+        employee: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                avatarUrl: true,
+                role: { select: { name: true, displayName: true } },
+              },
+            },
+          },
+        },
+        shop: true,
+        shift: true,
+      },
+      orderBy: [{ date: 'desc' }, { checkInTime: 'desc' }],
+      take: 200,
+    });
+
+    return res.json({ success: true, count: attendances.length, attendances });
+  } catch (error: any) {
+    console.error('getLateLogs error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+/**
+ * Submit a Late / Re-Check-In Approval Request following the role-based approval hierarchy:
+ * - HR -> Super Admin
+ * - Manager -> HR
+ * - Supervisor -> Assigned Manager
+ * - Employee -> Assigned Supervisor -> Assigned Manager (2-step)
  */
 export async function requestCheckInApproval(req: AuthRequest, res: Response) {
   try {
-    const { attendanceId, reason } = req.body;
     const userId = req.user?.id;
-    let employeeId = req.body.employeeId || req.user?.employeeId;
-
+    const requesterRole = req.user?.role || 'EMPLOYEE';
     if (!userId) {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    if (!reason || !String(reason).trim()) {
+    let { attendanceId, employeeId, reason, requestType } = req.body;
+    if (!reason || String(reason).trim().length < 3) {
       return res.status(400).json({
         success: false,
-        message: 'Please provide a valid reason for the Check-In approval request',
+        message: 'Please provide a valid reason for the late / check-in approval request',
       });
     }
 
+    const requesterUser = await prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        role: true,
+        employee: {
+          include: {
+            supervisor: { include: { user: { select: { id: true, name: true } } } },
+          },
+        },
+        supervisor: true,
+      },
+    });
+
     if (!employeeId) {
-      const emp = await prisma.employee.findFirst({ where: { userId } });
-      employeeId = emp?.id;
+      employeeId = requesterUser?.employee?.id;
     }
 
-    // Find the target attendance record (either explicit attendanceId or today's checked-out record)
     let attendance = attendanceId
       ? await prisma.attendance.findUnique({
           where: { id: String(attendanceId) },
@@ -603,28 +971,24 @@ export async function requestCheckInApproval(req: AuthRequest, res: Response) {
         where: {
           employeeId: String(employeeId),
           date: todayDateOnly,
-          checkOutTime: { not: null },
         },
         include: { employee: true, shop: true, shift: true },
-        orderBy: { checkOutTime: 'desc' },
+        orderBy: { checkInTime: 'desc' },
       });
     }
 
     if (!attendance) {
       return res.status(404).json({
         success: false,
-        message: 'No checked-out attendance record found for today',
+        message: 'No attendance record found for today to attach a late / check-in request',
       });
     }
 
-    if (!attendance.checkOutTime) {
-      return res.status(400).json({
-        success: false,
-        message: 'You are already checked in and on active duty',
-      });
-    }
+    const resolvedType =
+      requestType === 'RE_CHECKIN' || (attendance.checkOutTime != null && requestType !== 'LATE_CHECKIN')
+        ? 'RE_CHECKIN'
+        : 'LATE_CHECKIN';
 
-    // Prevent duplicate pending requests for the same attendance record
     const existingPending = await prisma.checkInApprovalRequest.findFirst({
       where: {
         attendanceId: attendance.id,
@@ -635,8 +999,78 @@ export async function requestCheckInApproval(req: AuthRequest, res: Response) {
     if (existingPending) {
       return res.status(400).json({
         success: false,
-        message: 'A Check-In approval request is already pending Admin review',
+        message: 'A request for this attendance record is already pending approval',
       });
+    }
+
+    let currentStage = 'SUPER_ADMIN';
+    let currentApproverId: string | null = null;
+    let supervisorApproverId: string | null = null;
+    let managerApproverId: string | null = null;
+    let hrApproverId: string | null = null;
+    let notifyUserIds: string[] = [];
+    let authorityLabel = 'Super Admin';
+
+    if (requesterRole === 'HR') {
+      currentStage = 'SUPER_ADMIN';
+      authorityLabel = 'Super Admin';
+      const admins = await prisma.user.findMany({
+        where: { status: { not: 'INACTIVE' }, role: { name: { in: ['SUPER_ADMIN', 'ADMIN'] } } },
+        select: { id: true },
+      });
+      notifyUserIds = admins.map((a) => a.id);
+    } else if (requesterRole === 'MANAGER') {
+      currentStage = 'HR';
+      authorityLabel = 'HR';
+      hrApproverId = requesterUser?.hrUserId || requesterUser?.employee?.hrUserId || null;
+      currentApproverId = hrApproverId;
+      if (hrApproverId) {
+        notifyUserIds = [hrApproverId];
+      } else {
+        const hrs = await prisma.user.findMany({
+          where: { status: { not: 'INACTIVE' }, role: { name: 'HR' } },
+          select: { id: true },
+        });
+        notifyUserIds = hrs.map((h) => h.id);
+      }
+    } else if (requesterRole === 'SUPERVISOR') {
+      currentStage = 'MANAGER';
+      authorityLabel = 'Manager';
+      managerApproverId =
+        requesterUser?.supervisor?.managerUserId || requesterUser?.employee?.managerUserId || null;
+      currentApproverId = managerApproverId;
+      if (managerApproverId) {
+        notifyUserIds = [managerApproverId];
+      } else {
+        const mgrs = await prisma.user.findMany({
+          where: { status: { not: 'INACTIVE' }, role: { name: 'MANAGER' } },
+          select: { id: true },
+        });
+        notifyUserIds = mgrs.map((m) => m.id);
+      }
+    } else {
+      const emp = requesterUser?.employee;
+      supervisorApproverId = emp?.supervisor?.userId || null;
+      managerApproverId = emp?.managerUserId || emp?.supervisor?.managerUserId || null;
+
+      if (!supervisorApproverId && !managerApproverId) {
+        return res.status(400).json({
+          success: false,
+          message: 'No assigned Supervisor or Manager found in your reporting hierarchy',
+        });
+      }
+
+      if (supervisorApproverId) {
+        currentStage = 'SUPERVISOR';
+        currentApproverId = supervisorApproverId;
+        authorityLabel = 'Supervisor';
+        notifyUserIds = [supervisorApproverId];
+      } else {
+        currentStage = 'MANAGER';
+        currentApproverId = managerApproverId;
+        authorityLabel = 'Manager';
+        notifyUserIds = managerApproverId ? [managerApproverId] : [];
+      }
     }
 
     const approvalRequest = await prisma.checkInApprovalRequest.create({
@@ -644,33 +1078,33 @@ export async function requestCheckInApproval(req: AuthRequest, res: Response) {
         attendanceId: attendance.id,
         employeeId: attendance.employeeId,
         userId,
+        requestType: resolvedType,
+        requesterRole,
         reason: String(reason).trim(),
         status: 'PENDING',
+        currentStage,
+        currentApproverId,
+        supervisorApproverId,
+        managerApproverId,
+        hrApproverId,
+        approvalHistory: [],
       },
       include: {
-        employee: true,
+        employee: { include: { user: { select: { avatarUrl: true, role: { select: { name: true } } } } } },
         attendance: { include: { shop: true, shift: true } },
       },
     });
 
-    // Notify all active Admins / Super Admins
-    const admins = await prisma.user.findMany({
-      where: {
-        status: { not: 'INACTIVE' },
-        role: { name: { in: ['SUPER_ADMIN', 'ADMIN'] } },
-      },
-      select: { id: true },
-    });
-
-    if (admins.length > 0) {
-      const requesterName = attendance.employee?.fullName || req.user?.name || 'HR Manager';
+    if (notifyUserIds.length > 0) {
+      const requesterName = attendance.employee?.fullName || req.user?.name || requesterRole;
+      const reqLabel = resolvedType === 'RE_CHECKIN' ? 'Re-Check-In' : 'Late Arrival';
       await Promise.all(
-        admins.map((admin) =>
+        notifyUserIds.map((targetId) =>
           prisma.notification.create({
             data: {
-              userId: admin.id,
-              title: 'Check-In Approval Request',
-              message: `${requesterName} requested Re-Check-In approval after accidental check-out. Reason: "${String(reason).trim()}"`,
+              userId: targetId,
+              title: `${reqLabel} Approval Request`,
+              message: `${requesterName} (${requesterRole}) submitted a ${reqLabel.toLowerCase()} request. Reason: "${String(reason).trim()}"`,
               type: 'CHECKIN_APPROVAL',
               isRead: false,
             },
@@ -681,8 +1115,8 @@ export async function requestCheckInApproval(req: AuthRequest, res: Response) {
 
     return res.status(201).json({
       success: true,
-      message: 'Check-In approval request submitted to Admin for review',
-      request: approvalRequest,
+      message: `Late request submitted to ${authorityLabel} for approval`,
+      request: { ...approvalRequest, canAct: false },
     });
   } catch (error: any) {
     console.error('Request check-in approval error:', error);
@@ -691,10 +1125,15 @@ export async function requestCheckInApproval(req: AuthRequest, res: Response) {
 }
 
 /**
- * List Check-In Approval Requests (Admin sees all; HR/staff with ?mine=true sees their own)
+ * List Late / Check-In Approval Requests strictly scoped by role and reporting hierarchy.
  */
 export async function getCheckInApprovalRequests(req: AuthRequest, res: Response) {
   try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
     const { status, mine } = req.query;
     const where: any = {};
 
@@ -702,14 +1141,48 @@ export async function getCheckInApprovalRequests(req: AuthRequest, res: Response
       where.status = String(status);
     }
 
-    if (mine === 'true' || (req.user?.role !== 'SUPER_ADMIN' && req.user?.role !== 'ADMIN')) {
-      where.userId = req.user?.id;
+    if (mine === 'true') {
+      where.userId = actor.id;
+    } else if (actor.role === 'SUPER_ADMIN' || actor.role === 'ADMIN') {
+      // Super Admin sees all requests across the organization
+    } else if (actor.role === 'HR') {
+      where.OR = [
+        { userId: actor.id },
+        { requesterRole: 'MANAGER', hrApproverId: actor.id },
+        { requesterRole: 'MANAGER', hrApproverId: null },
+        { currentStage: 'HR', currentApproverId: actor.id },
+      ];
+    } else if (actor.role === 'MANAGER') {
+      where.OR = [
+        { userId: actor.id },
+        { managerApproverId: actor.id, requesterRole: 'SUPERVISOR' },
+        { managerApproverId: actor.id, currentStage: { in: ['MANAGER', 'COMPLETED'] } },
+        { managerApproverId: actor.id, reviewedById: actor.id },
+        { currentStage: 'MANAGER', currentApproverId: actor.id },
+      ];
+    } else if (actor.role === 'SUPERVISOR') {
+      where.OR = [
+        { userId: actor.id },
+        { supervisorApproverId: actor.id },
+        { currentStage: 'SUPERVISOR', currentApproverId: actor.id },
+      ];
+    } else {
+      where.userId = actor.id;
     }
 
-    const requests = await prisma.checkInApprovalRequest.findMany({
+    const rawRequests = await prisma.checkInApprovalRequest.findMany({
       where,
       include: {
-        employee: { include: { user: { select: { avatarUrl: true } } } },
+        employee: {
+          include: {
+            user: {
+              select: {
+                avatarUrl: true,
+                role: { select: { name: true, displayName: true } },
+              },
+            },
+          },
+        },
         attendance: {
           include: {
             shop: true,
@@ -721,6 +1194,12 @@ export async function getCheckInApprovalRequests(req: AuthRequest, res: Response
       take: 100,
     });
 
+    const requests = rawRequests.map((r) => ({
+      ...r,
+      approvalHistory: getHistoryArray(r.approvalHistory),
+      canAct: canUserActOnRequest(actor, r),
+    }));
+
     return res.json({ success: true, requests });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -728,12 +1207,17 @@ export async function getCheckInApprovalRequests(req: AuthRequest, res: Response
 }
 
 /**
- * Admin approves a Check-In Approval Request -> reopens today's duty session (clears accidental checkOutTime)
+ * Role-based Multi-Stage Approval with automatic forwarding & history tracking.
  */
 export async function approveCheckInApproval(req: AuthRequest, res: Response) {
   try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
     const id = String(req.params.id);
-    const adminRemarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
+    const remarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
 
     const existing = await prisma.checkInApprovalRequest.findUnique({
       where: { id },
@@ -741,48 +1225,129 @@ export async function approveCheckInApproval(req: AuthRequest, res: Response) {
     });
 
     if (!existing) {
-      return res.status(404).json({ success: false, message: 'Check-In approval request not found' });
+      return res.status(404).json({ success: false, message: 'Late / Check-In approval request not found' });
+    }
+
+    if (existing.userId === actor.id) {
+      return res.status(403).json({ success: false, message: 'You cannot approve your own late request' });
     }
 
     if (existing.status !== 'PENDING') {
       return res.status(400).json({ success: false, message: `Request is already ${existing.status}` });
     }
 
+    if (!canUserActOnRequest(actor, existing)) {
+      return res.status(403).json({
+        success: false,
+        message: `You are not authorized to approve this request at the current stage (${existing.currentStage})`,
+      });
+    }
+
+    const now = new Date();
+    const history = getHistoryArray(existing.approvalHistory);
+    const nextHistory: ApprovalHistoryEntry[] = [
+      ...history,
+      {
+        stage: existing.currentStage,
+        approverId: actor.id,
+        approverName: actor.name,
+        approverRole: actor.role,
+        action: 'APPROVED',
+        comments: remarks,
+        timestamp: now.toISOString(),
+      },
+    ];
+
+    if (existing.currentStage === 'SUPERVISOR' && existing.managerApproverId) {
+      const forwarded = await prisma.checkInApprovalRequest.update({
+        where: { id },
+        data: {
+          status: 'PENDING',
+          currentStage: 'MANAGER',
+          currentApproverId: existing.managerApproverId,
+          approvalHistory: nextHistory as any,
+          adminRemarks: remarks,
+        },
+        include: {
+          employee: { include: { user: { select: { avatarUrl: true } } } },
+          attendance: { include: { shop: true, shift: true } },
+        },
+      });
+
+      const empName = existing.employee?.fullName || 'Employee';
+      await prisma.notification.create({
+        data: {
+          userId: existing.managerApproverId,
+          title: 'Late Request Forwarded for Final Approval',
+          message: `Supervisor ${actor.name} approved ${empName}'s late request and forwarded it to you for final approval.`,
+          type: 'CHECKIN_APPROVAL',
+          isRead: false,
+        },
+      });
+
+      await prisma.notification.create({
+        data: {
+          userId: existing.userId,
+          title: 'Supervisor Approved Your Late Request',
+          message: `Your Supervisor (${actor.name}) approved your late request. It has been forwarded to your Manager for final approval.`,
+          type: 'CHECKIN_APPROVAL',
+          isRead: false,
+        },
+      });
+
+      return res.json({
+        success: true,
+        forwarded: true,
+        message: 'Approved by Supervisor and forwarded to Manager for final approval.',
+        request: { ...forwarded, approvalHistory: nextHistory, canAct: false },
+      });
+    }
+
     const updatedRequest = await prisma.checkInApprovalRequest.update({
       where: { id },
       data: {
         status: 'APPROVED',
-        adminRemarks,
-        reviewedById: req.user?.id || null,
-        reviewedAt: new Date(),
+        currentStage: 'COMPLETED',
+        currentApproverId: null,
+        approvalHistory: nextHistory as any,
+        adminRemarks: remarks,
+        reviewedById: actor.id,
+        reviewedAt: now,
       },
       include: {
-        employee: true,
+        employee: { include: { user: { select: { avatarUrl: true } } } },
         attendance: { include: { shop: true, shift: true } },
       },
     });
 
-    // Reopen the attendance record so HR is back on active duty and can check out properly later
-    await prisma.attendance.update({
-      where: { id: existing.attendanceId },
-      data: {
-        checkOutTime: null,
-        checkOutLat: null,
-        checkOutLng: null,
-        checkOutAccuracy: null,
-        checkOutDistance: null,
-        workDurationMinutes: 0,
-        status: 'PRESENT',
-        remarks: `Re-Check-In approved by Admin (${existing.reason})`,
-      },
-    });
+    if (existing.requestType === 'RE_CHECKIN' && existing.attendance?.checkOutTime) {
+      await prisma.attendance.update({
+        where: { id: existing.attendanceId },
+        data: {
+          checkOutTime: null,
+          checkOutLat: null,
+          checkOutLng: null,
+          checkOutAccuracy: null,
+          checkOutDistance: null,
+          workDurationMinutes: 0,
+          status: 'PRESENT',
+          remarks: `Re-Check-In approved by ${actor.name} (${existing.reason})`,
+        },
+      });
+    } else {
+      await prisma.attendance.update({
+        where: { id: existing.attendanceId },
+        data: {
+          remarks: `Late request approved by ${actor.name} (${actor.role})${remarks ? ` · ${remarks}` : ''}`,
+        },
+      });
+    }
 
-    // Notify the requesting HR user
     await prisma.notification.create({
       data: {
         userId: existing.userId,
-        title: 'Check-In Approval Granted',
-        message: `Admin approved your Re-Check-In request.${adminRemarks ? ` Remarks: ${adminRemarks}` : ''} Your duty session has been resumed.`,
+        title: 'Late / Check-In Request Approved',
+        message: `${actor.name} (${actor.role}) granted final approval for your request.${remarks ? ` Remarks: ${remarks}` : ''}`,
         type: 'CHECKIN_APPROVAL',
         isRead: false,
       },
@@ -790,8 +1355,8 @@ export async function approveCheckInApproval(req: AuthRequest, res: Response) {
 
     return res.json({
       success: true,
-      message: 'Check-In approval granted. Duty session resumed.',
-      request: updatedRequest,
+      message: 'Request approved successfully.',
+      request: { ...updatedRequest, approvalHistory: nextHistory, canAct: false },
     });
   } catch (error: any) {
     console.error('Approve check-in request error:', error);
@@ -800,35 +1365,69 @@ export async function approveCheckInApproval(req: AuthRequest, res: Response) {
 }
 
 /**
- * Admin rejects a Check-In Approval Request
+ * Role-based Rejection (immediately sets status to REJECTED and halts forwarding).
  */
 export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
   try {
+    const actor = req.user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Unauthorized' });
+    }
+
     const id = String(req.params.id);
-    const adminRemarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
+    const remarks = req.body?.remarks ? String(req.body.remarks).trim() : null;
 
     const existing = await prisma.checkInApprovalRequest.findUnique({
       where: { id },
     });
 
     if (!existing) {
-      return res.status(404).json({ success: false, message: 'Check-In approval request not found' });
+      return res.status(404).json({ success: false, message: 'Late / Check-In approval request not found' });
+    }
+
+    if (existing.userId === actor.id) {
+      return res.status(403).json({ success: false, message: 'You cannot reject your own late request' });
     }
 
     if (existing.status !== 'PENDING') {
       return res.status(400).json({ success: false, message: `Request is already ${existing.status}` });
     }
 
+    if (!canUserActOnRequest(actor, existing)) {
+      return res.status(403).json({
+        success: false,
+        message: `You are not authorized to reject this request at the current stage (${existing.currentStage})`,
+      });
+    }
+
+    const now = new Date();
+    const history = getHistoryArray(existing.approvalHistory);
+    const nextHistory: ApprovalHistoryEntry[] = [
+      ...history,
+      {
+        stage: existing.currentStage,
+        approverId: actor.id,
+        approverName: actor.name,
+        approverRole: actor.role,
+        action: 'REJECTED',
+        comments: remarks,
+        timestamp: now.toISOString(),
+      },
+    ];
+
     const updatedRequest = await prisma.checkInApprovalRequest.update({
       where: { id },
       data: {
         status: 'REJECTED',
-        adminRemarks,
-        reviewedById: req.user?.id || null,
-        reviewedAt: new Date(),
+        currentStage: 'REJECTED',
+        currentApproverId: null,
+        approvalHistory: nextHistory as any,
+        adminRemarks: remarks,
+        reviewedById: actor.id,
+        reviewedAt: now,
       },
       include: {
-        employee: true,
+        employee: { include: { user: { select: { avatarUrl: true } } } },
         attendance: { include: { shop: true, shift: true } },
       },
     });
@@ -836,8 +1435,8 @@ export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
     await prisma.notification.create({
       data: {
         userId: existing.userId,
-        title: 'Check-In Approval Rejected',
-        message: `Admin rejected your Re-Check-In request.${adminRemarks ? ` Reason: ${adminRemarks}` : ''}`,
+        title: 'Late / Check-In Request Rejected',
+        message: `${actor.name} (${actor.role}) rejected your request.${remarks ? ` Reason: ${remarks}` : ''}`,
         type: 'CHECKIN_APPROVAL',
         isRead: false,
       },
@@ -845,8 +1444,8 @@ export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
 
     return res.json({
       success: true,
-      message: 'Check-In approval request rejected.',
-      request: updatedRequest,
+      message: 'Request rejected.',
+      request: { ...updatedRequest, approvalHistory: nextHistory, canAct: false },
     });
   } catch (error: any) {
     console.error('Reject check-in request error:', error);
