@@ -199,6 +199,41 @@ export async function createSupervisor(req: AuthRequest, res: Response) {
         });
       }
 
+      // Create shadow Employee record so Supervisor can check in, pause, and check out at assigned shops
+      const morningShift = await tx.shift.findFirst({ where: { status: 'ACTIVE' }, orderBy: { id: 'asc' } });
+      const shadowEmp = await tx.employee.create({
+        data: {
+          employeeCode: ids.supervisorCode!,
+          userId: user.id,
+          fullName: trimmedName,
+          email: finalEmail,
+          phone: phone.trim(),
+          department: department || 'Field Operations',
+          designation: 'Supervisor',
+          employeeType: 'PERMANENT',
+          employmentStatus: 'ACTIVE',
+          currentShopId: targetShopIds[0] || null,
+          hrUserId: hrUserId || null,
+          managerUserId: managerUserId || null,
+          assignmentType: 'SHOP',
+        },
+      });
+      for (let i = 0; i < targetShopIds.length; i++) {
+        await tx.employeeShopAssignment.create({
+          data: {
+            employeeId: shadowEmp.id,
+            shopId: targetShopIds[i],
+            isPrimary: i === 0,
+            status: 'ACTIVE',
+          },
+        });
+      }
+      if (morningShift) {
+        await tx.employeeShift.create({
+          data: { employeeId: shadowEmp.id, shiftId: morningShift.id },
+        });
+      }
+
       return { user, supervisor, tempPassword: defaultPwd };
     });
 
@@ -287,19 +322,43 @@ export async function updateSupervisorShops(req: AuthRequest, res: Response) {
         });
       }
       if (supervisor.userId) {
-        const shadowEmp = await tx.employee.findUnique({ where: { userId: supervisor.userId } });
-        if (shadowEmp) {
-          await tx.employeeShopAssignment.deleteMany({ where: { employeeId: shadowEmp.id } });
-          for (const sId of uniqueShopIds) {
-            await tx.employeeShopAssignment.create({
-              data: { employeeId: shadowEmp.id, shopId: sId, status: 'ACTIVE' },
+        let shadowEmp = await tx.employee.findUnique({ where: { userId: supervisor.userId } });
+        if (!shadowEmp) {
+          const supUser = await tx.user.findUnique({ where: { id: supervisor.userId } });
+          const morningShift = await tx.shift.findFirst({ where: { status: 'ACTIVE' }, orderBy: { id: 'asc' } });
+          shadowEmp = await tx.employee.create({
+            data: {
+              employeeCode: supervisor.supervisorCode,
+              userId: supervisor.userId,
+              fullName: supervisor.fullName,
+              email: supUser?.email || `${supervisor.supervisorCode.toLowerCase()}@kvrbest.in`,
+              phone: supervisor.phone,
+              department: supervisor.department || 'Field Operations',
+              designation: 'Supervisor',
+              employeeType: 'PERMANENT',
+              employmentStatus: 'ACTIVE',
+              currentShopId: uniqueShopIds[0] || null,
+              hrUserId: supervisor.hrUserId || null,
+              managerUserId: supervisor.managerUserId || null,
+              assignmentType: 'SHOP',
+            },
+          });
+          if (morningShift) {
+            await tx.employeeShift.create({
+              data: { employeeId: shadowEmp.id, shiftId: morningShift.id },
             });
           }
-          await tx.employee.update({
-            where: { id: shadowEmp.id },
-            data: { currentShopId: uniqueShopIds[0] || null },
+        }
+        await tx.employeeShopAssignment.deleteMany({ where: { employeeId: shadowEmp.id } });
+        for (let i = 0; i < uniqueShopIds.length; i++) {
+          await tx.employeeShopAssignment.create({
+            data: { employeeId: shadowEmp.id, shopId: uniqueShopIds[i], isPrimary: i === 0, status: 'ACTIVE' },
           });
         }
+        await tx.employee.update({
+          where: { id: shadowEmp.id },
+          data: { currentShopId: uniqueShopIds[0] || null },
+        });
       }
     });
 

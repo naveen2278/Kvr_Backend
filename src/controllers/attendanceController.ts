@@ -107,20 +107,21 @@ export async function checkIn(req: AuthRequest, res: Response) {
   try {
     let { employeeId, shopId, shiftId, latitude, longitude, accuracy } = req.body;
     const isHr = req.user?.role === 'HR' || req.user?.role === 'MANAGER';
+    const isSupervisor = req.user?.role === 'SUPERVISOR';
 
     // Default to authenticated employee if not supplied
     if (!employeeId && req.user?.employeeId) {
       employeeId = req.user.employeeId;
     }
 
-    if (!employeeId && isHr && req.user?.id) {
-      const hrEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
-      if (hrEmp) {
-        employeeId = hrEmp.id;
+    if (!employeeId && (isHr || isSupervisor) && req.user?.id) {
+      const selfEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
+      if (selfEmp) {
+        employeeId = selfEmp.id;
       }
     }
 
-    if (!employeeId) {
+    if (!employeeId && !isHr && !isSupervisor) {
       return res.status(400).json({
         success: false,
         message: 'Employee ID is required for check-in',
@@ -150,7 +151,7 @@ export async function checkIn(req: AuthRequest, res: Response) {
         })
       : null;
 
-    if (!employee && isHr && req.user?.id) {
+    if (!employee && (isHr || isSupervisor) && req.user?.id) {
       employee = await prisma.employee.findFirst({
         where: { userId: req.user.id },
         include: {
@@ -160,23 +161,39 @@ export async function checkIn(req: AuthRequest, res: Response) {
       });
 
       if (!employee) {
+        const sup = isSupervisor
+          ? await prisma.supervisor.findUnique({
+              where: { userId: req.user.id },
+              include: { assignedShops: true },
+            })
+          : null;
+        const supShopIds = (sup?.assignedShops || []).map((a) => a.shopId);
         employee = await prisma.employee.create({
           data: {
             userId: req.user.id,
-            employeeCode: `HR-${Date.now().toString().slice(-4)}`,
-            fullName: req.user.name || 'HR Manager',
-            email: req.user.email || 'hr@kvrbest.com',
-            phone: '+919999999999',
-            designation: 'HR Operations Manager',
-            department: 'Human Resources',
+            employeeCode: sup?.supervisorCode || `HR-${Date.now().toString().slice(-4)}`,
+            fullName: sup?.fullName || req.user.name || 'Operations Staff',
+            email: req.user.email || 'staff@kvrbest.com',
+            phone: sup?.phone || '+919999999999',
+            designation: isSupervisor ? 'Supervisor' : 'HR Operations Manager',
+            department: isSupervisor ? 'Field Operations' : 'Human Resources',
             employmentStatus: 'ACTIVE',
             employeeType: 'PERMANENT',
+            currentShopId: supShopIds[0] || null,
+            hrUserId: sup?.hrUserId || null,
+            managerUserId: sup?.managerUserId || null,
+            assignmentType: 'SHOP',
           },
           include: {
             shopAssignments: { include: { shop: true } },
             employeeShifts: { include: { shift: true } },
           },
         });
+        for (let i = 0; i < supShopIds.length; i++) {
+          await prisma.employeeShopAssignment.create({
+            data: { employeeId: employee.id, shopId: supShopIds[i], isPrimary: i === 0, status: 'ACTIVE' },
+          });
+        }
       }
     }
 
@@ -277,11 +294,12 @@ export async function checkIn(req: AuthRequest, res: Response) {
       });
     }
 
-    // Check existing attendance today
+    // Check existing attendance today for this specific shop & shift
     const existing = await prisma.attendance.findFirst({
       where: {
         employeeId: employee.id,
         shiftId: shift.id,
+        shopId: shop.id,
         date: todayDateOnly,
       },
     });
@@ -335,6 +353,65 @@ export async function checkIn(req: AuthRequest, res: Response) {
         isLate = true;
         lateByMinutes = shopWindow.nowMin - shopWindow.openMin;
       }
+    }
+
+    // If supervisor/multi-shop staff is still checked in at another shop today, auto-close that visit first
+    const openOtherAttendances = await prisma.attendance.findMany({
+      where: {
+        employeeId: employee.id,
+        date: todayDateOnly,
+        shopId: { not: shop.id },
+        checkInTime: { not: null },
+        checkOutTime: null,
+      },
+    });
+    for (const prevAtt of openOtherAttendances) {
+      const prevDiffMs = now.getTime() - new Date(prevAtt.checkInTime!).getTime();
+      const prevDuration = Math.max(1, Math.round(prevDiffMs / (1000 * 60)));
+      let prevBreak = (prevAtt as any).breakMinutes || 0;
+      let prevLunch = (prevAtt as any).lunchMinutes || 0;
+      const prevLogs: any[] = Array.isArray((prevAtt as any).pauseLogs)
+        ? [...((prevAtt as any).pauseLogs as any[])]
+        : [];
+      if ((prevAtt as any).activePauseType && (prevAtt as any).activePauseStart) {
+        const pStart = new Date((prevAtt as any).activePauseStart);
+        const pSecs = Math.max(1, Math.round((now.getTime() - pStart.getTime()) / 1000));
+        const pMins = Math.max(1, Math.round(pSecs / 60));
+        if ((prevAtt as any).activePauseType === 'LUNCH') {
+          prevLunch += pMins;
+        } else {
+          prevBreak += pMins;
+        }
+        const openIdx = prevLogs.findIndex((p) => !p.endTime);
+        if (openIdx >= 0) {
+          prevLogs[openIdx] = {
+            ...prevLogs[openIdx],
+            endTime: now.toISOString(),
+            durationMinutes: pMins,
+            durationSeconds: pSecs,
+          };
+        } else {
+          prevLogs.push({
+            type: (prevAtt as any).activePauseType,
+            startTime: pStart.toISOString(),
+            endTime: now.toISOString(),
+            durationMinutes: pMins,
+            durationSeconds: pSecs,
+          });
+        }
+      }
+      await prisma.attendance.update({
+        where: { id: prevAtt.id },
+        data: {
+          checkOutTime: now,
+          workDurationMinutes: prevDuration,
+          breakMinutes: prevBreak,
+          lunchMinutes: prevLunch,
+          activePauseType: null,
+          activePauseStart: null,
+          pauseLogs: prevLogs as any,
+        },
+      });
     }
 
     let attendance;
@@ -429,10 +506,10 @@ export async function checkOut(req: AuthRequest, res: Response) {
       employeeId = req.user.employeeId;
     }
 
-    if (!employeeId && isHr && req.user?.id) {
-      const hrEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
-      if (hrEmp) {
-        employeeId = hrEmp.id;
+    if (!employeeId && (isHr || req.user?.role === 'SUPERVISOR') && req.user?.id) {
+      const selfEmp = await prisma.employee.findFirst({ where: { userId: req.user.id } });
+      if (selfEmp) {
+        employeeId = selfEmp.id;
       }
     }
 
@@ -448,6 +525,8 @@ export async function checkOut(req: AuthRequest, res: Response) {
         employeeId: String(employeeId),
         date: todayDateOnly,
         checkInTime: { not: null },
+        checkOutTime: null,
+        ...(shopId ? { shopId: String(shopId) } : {}),
       },
       include: { shop: true, shift: true },
       orderBy: { checkInTime: 'desc' },
@@ -1301,11 +1380,12 @@ export async function rejectCheckInApproval(req: AuthRequest, res: Response) {
 export async function togglePause(req: AuthRequest, res: Response) {
   try {
     const rawType = String(req.body?.type || '').toUpperCase();
-    if (rawType !== 'BREAK' && rawType !== 'LUNCH') {
-      return res.status(400).json({ success: false, message: 'Pause type must be BREAK or LUNCH' });
+    if (rawType !== 'BREAK' && rawType !== 'LUNCH' && rawType !== 'PASS') {
+      return res.status(400).json({ success: false, message: 'Pause type must be BREAK, LUNCH, or PASS' });
     }
 
     let employeeId = req.body?.employeeId ? String(req.body.employeeId) : req.user?.employeeId;
+    const shopId = req.body?.shopId ? String(req.body.shopId) : undefined;
     if (!employeeId && req.user?.id) {
       const emp = await prisma.employee.findFirst({
         where: { userId: req.user.id },
@@ -1327,6 +1407,7 @@ export async function togglePause(req: AuthRequest, res: Response) {
         date: todayDateOnly,
         checkInTime: { not: null },
         checkOutTime: null,
+        ...(shopId ? { shopId } : {}),
       },
       orderBy: { checkInTime: 'desc' },
     });
@@ -1351,10 +1432,10 @@ export async function togglePause(req: AuthRequest, res: Response) {
     const closeOpenPause = (endedType: string, start: Date) => {
       const secs = Math.max(1, Math.round((now.getTime() - start.getTime()) / 1000));
       const mins = Math.max(1, Math.round(secs / 60));
-      if (endedType === 'BREAK') {
-        breakMinutes += mins;
-      } else {
+      if (endedType === 'LUNCH') {
         lunchMinutes += mins;
+      } else {
+        breakMinutes += mins;
       }
       const openIdx = pauseLogs.findIndex((p) => !p.endTime);
       if (openIdx >= 0) {

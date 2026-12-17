@@ -340,7 +340,7 @@ model Attendance {
   locations               AttendanceLocation[]
   checkInApprovalRequests CheckInApprovalRequest[]
 
-  @@unique([employeeId, date, shiftId])
+  @@unique([employeeId, date, shiftId, shopId])
   @@index([date, status])
 }
 

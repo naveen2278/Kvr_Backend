@@ -584,10 +584,10 @@ async function main() {
     data: { code: 'SL', name: 'Sick Leave', daysPerYear: 12, paid: true, description: 'Medical recovery' }
   });
   const ltAnnual = await prisma.leaveType.create({
-    data: { code: 'AL', name: 'Annual Leave', daysPerYear: 15, paid: true, description: 'Paid planned vacation' }
+    data: { code: 'AL', name: 'Annual Leave', daysPerYear: 16, paid: true, description: 'Paid planned vacation' }
   });
 
-  // Leave Balances for Employees
+  // Leave Balances for Employees (12 + 12 + 16 = 40 total days/year)
   for (const emp of [emp1, emp2, emp3, tempEmp1]) {
     await prisma.leaveBalance.create({
       data: { employeeId: emp.id, leaveTypeId: ltCasual.id, year: 2026, totalAllowed: 12, usedDays: 2, pendingDays: 0, remainingDays: 10 }
@@ -596,7 +596,7 @@ async function main() {
       data: { employeeId: emp.id, leaveTypeId: ltSick.id, year: 2026, totalAllowed: 12, usedDays: 1, pendingDays: 0, remainingDays: 11 }
     });
     await prisma.leaveBalance.create({
-      data: { employeeId: emp.id, leaveTypeId: ltAnnual.id, year: 2026, totalAllowed: 15, usedDays: 3, pendingDays: 1, remainingDays: 11 }
+      data: { employeeId: emp.id, leaveTypeId: ltAnnual.id, year: 2026, totalAllowed: 16, usedDays: 3, pendingDays: 1, remainingDays: 12 }
     });
   }
 

@@ -142,7 +142,10 @@ export async function login(req: AuthRequest, res: Response) {
                 department: user.employee.department,
                 designation: user.employee.designation,
                 employeeType: user.employee.employeeType,
-                assignedShop: user.employee.shopAssignments[0]?.shop || null,
+                assignedShop: user.employee.shopAssignments[0]?.shop || user.supervisor?.assignedShops[0]?.shop || null,
+                assignedShops: user.employee.shopAssignments.length > 0
+                  ? user.employee.shopAssignments.map((sa) => sa.shop)
+                  : (user.supervisor?.assignedShops || []).map((as) => as.shop),
                 assignedShift: user.employee.employeeShifts[0]?.shift || null,
                 supervisor: empSup
                   ? {
@@ -258,7 +261,10 @@ export async function getMe(req: AuthRequest, res: Response) {
                 department: user.employee.department,
                 designation: user.employee.designation,
                 employeeType: user.employee.employeeType,
-                assignedShop: user.employee.shopAssignments[0]?.shop || null,
+                assignedShop: user.employee.shopAssignments[0]?.shop || user.supervisor?.assignedShops[0]?.shop || null,
+                assignedShops: user.employee.shopAssignments.length > 0
+                  ? user.employee.shopAssignments.map((sa) => sa.shop)
+                  : (user.supervisor?.assignedShops || []).map((as) => as.shop),
                 assignedShift: user.employee.employeeShifts[0]?.shift || null,
                 supervisor: empSup
                   ? {

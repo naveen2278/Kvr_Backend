@@ -2,9 +2,121 @@ import { Response } from 'express';
 import prisma from '../config/db';
 import { AuthRequest, createAuditLog } from '../middleware/auth';
 
+const TOTAL_ANNUAL_LEAVE_DAYS = 40;
+
+/**
+ * Ensures all default LeaveTypes exist (totaling 40 days/year: CL 12 + SL 12 + AL 16)
+ * and syncs LeaveBalance rows for the given employee & year from actual LeaveRequest records.
+ */
+async function syncEmployeeLeaveBalances(employeeId: string, year: number) {
+  let leaveTypes = await prisma.leaveType.findMany({ orderBy: { code: 'asc' } });
+
+  if (leaveTypes.length === 0) {
+    await prisma.leaveType.createMany({
+      data: [
+        { code: 'CL', name: 'Casual Leave', daysPerYear: 12, paid: true, description: 'General personal matters' },
+        { code: 'SL', name: 'Sick Leave', daysPerYear: 12, paid: true, description: 'Medical recovery' },
+        { code: 'AL', name: 'Annual Leave', daysPerYear: 16, paid: true, description: 'Paid planned vacation' },
+      ],
+    });
+    leaveTypes = await prisma.leaveType.findMany({ orderBy: { code: 'asc' } });
+  } else {
+    // If legacy seed had 12+12+15 = 39, bump AL to 16 so total allocation = 40
+    const sumDays = leaveTypes.reduce((acc, lt) => acc + (lt.daysPerYear || 0), 0);
+    if (sumDays === 39) {
+      const al = leaveTypes.find((lt) => lt.code === 'AL');
+      if (al && al.daysPerYear === 15) {
+        await prisma.leaveType.update({ where: { id: al.id }, data: { daysPerYear: 16 } });
+        al.daysPerYear = 16;
+      }
+    }
+  }
+
+  const yearStart = new Date(Date.UTC(year, 0, 1));
+  const yearEnd = new Date(Date.UTC(year + 1, 0, 1));
+
+  const [existingBalances, requests] = await Promise.all([
+    prisma.leaveBalance.findMany({
+      where: { employeeId, year },
+    }),
+    prisma.leaveRequest.findMany({
+      where: {
+        employeeId,
+        startDate: { gte: yearStart, lt: yearEnd },
+        status: { in: ['APPROVED', 'PENDING'] },
+      },
+      select: { leaveTypeId: true, totalDays: true, status: true },
+    }),
+  ]);
+
+  const usedByType = new Map<string, number>();
+  const pendingByType = new Map<string, number>();
+  for (const r of requests) {
+    if (r.status === 'APPROVED') {
+      usedByType.set(r.leaveTypeId, (usedByType.get(r.leaveTypeId) || 0) + (r.totalDays || 0));
+    } else if (r.status === 'PENDING') {
+      pendingByType.set(r.leaveTypeId, (pendingByType.get(r.leaveTypeId) || 0) + (r.totalDays || 0));
+    }
+  }
+
+  const existingByType = new Map(existingBalances.map((b) => [b.leaveTypeId, b]));
+  const totalDefined = leaveTypes.reduce((acc, lt) => acc + (lt.daysPerYear || 0), 0);
+
+  for (const lt of leaveTypes) {
+    // Scale proportionally only if custom types don't already sum to 40
+    const allowed =
+      totalDefined === TOTAL_ANNUAL_LEAVE_DAYS || totalDefined === 0
+        ? lt.daysPerYear
+        : Math.max(1, Math.round((lt.daysPerYear / totalDefined) * TOTAL_ANNUAL_LEAVE_DAYS));
+    const used = usedByType.get(lt.id) || 0;
+    const pending = pendingByType.get(lt.id) || 0;
+    const remaining = Math.max(0, allowed - used - pending);
+
+    const existing = existingByType.get(lt.id);
+    if (!existing) {
+      await prisma.leaveBalance.create({
+        data: {
+          employeeId,
+          leaveTypeId: lt.id,
+          year,
+          totalAllowed: allowed,
+          usedDays: used,
+          pendingDays: pending,
+          remainingDays: remaining,
+        },
+      });
+    } else if (
+      existing.totalAllowed !== allowed ||
+      existing.usedDays !== used ||
+      existing.pendingDays !== pending ||
+      existing.remainingDays !== remaining
+    ) {
+      await prisma.leaveBalance.update({
+        where: { id: existing.id },
+        data: {
+          totalAllowed: allowed,
+          usedDays: used,
+          pendingDays: pending,
+          remainingDays: remaining,
+        },
+      });
+    }
+  }
+}
+
 export async function getLeaveTypes(req: AuthRequest, res: Response) {
   try {
-    const leaveTypes = await prisma.leaveType.findMany();
+    let leaveTypes = await prisma.leaveType.findMany({ orderBy: { code: 'asc' } });
+    if (leaveTypes.length === 0) {
+      await prisma.leaveType.createMany({
+        data: [
+          { code: 'CL', name: 'Casual Leave', daysPerYear: 12, paid: true, description: 'General personal matters' },
+          { code: 'SL', name: 'Sick Leave', daysPerYear: 12, paid: true, description: 'Medical recovery' },
+          { code: 'AL', name: 'Annual Leave', daysPerYear: 16, paid: true, description: 'Paid planned vacation' },
+        ],
+      });
+      leaveTypes = await prisma.leaveType.findMany({ orderBy: { code: 'asc' } });
+    }
     return res.json({ success: true, leaveTypes });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
@@ -59,8 +171,30 @@ export async function applyLeave(req: AuthRequest, res: Response) {
 
     const start = new Date(startDate);
     const end = new Date(endDate);
+    if (end.getTime() < start.getTime()) {
+      return res.status(400).json({ success: false, message: 'End date cannot be before start date' });
+    }
     const diffTime = Math.abs(end.getTime() - start.getTime());
     const totalDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+
+    const year = start.getFullYear();
+    await syncEmployeeLeaveBalances(String(employeeId), year);
+
+    const typeBalance = await prisma.leaveBalance.findUnique({
+      where: {
+        employeeId_leaveTypeId_year: {
+          employeeId: String(employeeId),
+          leaveTypeId: String(leaveTypeId),
+          year,
+        },
+      },
+    });
+    if (typeBalance && totalDays > typeBalance.remainingDays) {
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient leave balance. Available: ${typeBalance.remainingDays} day(s), Requested: ${totalDays} day(s).`,
+      });
+    }
 
     const leaveRequest = await prisma.leaveRequest.create({
       data: {
@@ -74,6 +208,8 @@ export async function applyLeave(req: AuthRequest, res: Response) {
       },
       include: { employee: true, leaveType: true },
     });
+
+    await syncEmployeeLeaveBalances(String(employeeId), year);
 
     // Notify supervisor
     if (leaveRequest.employee.supervisorId) {
@@ -163,20 +299,13 @@ export async function approveLeave(req: AuthRequest, res: Response) {
       }
     }
 
-    // Deduct leave balance
-    await prisma.leaveBalance.updateMany({
-      where: {
-        employeeId: request.employeeId,
-        leaveTypeId: request.leaveTypeId,
-        year: request.startDate.getFullYear(),
-      },
-      data: {
-        usedDays: { increment: request.totalDays },
-        remainingDays: { decrement: request.totalDays },
-      },
-    });
+    // Recalculate and persist leave balance (moves pending -> used)
+    await syncEmployeeLeaveBalances(request.employeeId, request.startDate.getFullYear());
 
     // Notify employee of approval
+    // Recalculate and persist leave balance (frees pending days back to remaining)
+    await syncEmployeeLeaveBalances(request.employeeId, request.startDate.getFullYear());
+
     if (request.employee.userId) {
       await prisma.notification.create({
         data: {
@@ -228,6 +357,9 @@ export async function rejectLeave(req: AuthRequest, res: Response) {
       },
     });
 
+    // Recalculate and persist leave balance (frees pending days back to remaining)
+    await syncEmployeeLeaveBalances(request.employeeId, request.startDate.getFullYear());
+
     if (request.employee.userId) {
       await prisma.notification.create({
         data: {
@@ -247,20 +379,40 @@ export async function rejectLeave(req: AuthRequest, res: Response) {
 
 export async function getLeaveBalances(req: AuthRequest, res: Response) {
   try {
-    let { employeeId } = req.query;
+    let { employeeId, year } = req.query;
     if (!employeeId && req.user?.employeeId) {
       employeeId = String(req.user.employeeId);
     }
 
+    const targetYear = year ? parseInt(String(year), 10) : new Date().getFullYear();
+
+    if (employeeId) {
+      await syncEmployeeLeaveBalances(String(employeeId), targetYear);
+    }
+
     const where: any = {};
     if (employeeId) where.employeeId = String(employeeId);
+    where.year = targetYear;
 
     const balances = await prisma.leaveBalance.findMany({
       where,
       include: { leaveType: true, employee: true },
+      orderBy: { leaveType: { code: 'asc' } },
     });
 
-    return res.json({ success: true, balances });
+    const totalAllowed = balances.reduce((s, b) => s + (b.totalAllowed || 0), 0);
+    const totalUsed = balances.reduce((s, b) => s + (b.usedDays || 0), 0);
+    const totalPending = balances.reduce((s, b) => s + (b.pendingDays || 0), 0);
+    const totalRemaining = balances.reduce((s, b) => s + (b.remainingDays || 0), 0);
+
+    return res.json({
+      success: true,
+      totalAllowed,
+      totalUsed,
+      totalPending,
+      totalRemaining,
+      balances,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
