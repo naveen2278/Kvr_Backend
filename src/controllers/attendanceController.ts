@@ -492,6 +492,37 @@ export async function checkIn(req: AuthRequest, res: Response) {
 }
 
 /**
+ * Finds the employee's active (un-checked-out) attendance within the last 24 hours.
+ * Avoids exact UTC-midnight `date` equality issues across IST/UTC servers and falls
+ * back to the latest open check-in if a specific `shopId` doesn't match.
+ */
+async function findActiveCheckIn(employeeId: string, shopId?: string) {
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  if (shopId) {
+    const byShop = await prisma.attendance.findFirst({
+      where: {
+        employeeId: String(employeeId),
+        shopId: String(shopId),
+        checkInTime: { gte: since },
+        checkOutTime: null,
+      },
+      include: { shop: true, shift: true },
+      orderBy: { checkInTime: 'desc' },
+    });
+    if (byShop) return byShop;
+  }
+  return prisma.attendance.findFirst({
+    where: {
+      employeeId: String(employeeId),
+      checkInTime: { gte: since },
+      checkOutTime: null,
+    },
+    include: { shop: true, shift: true },
+    orderBy: { checkInTime: 'desc' },
+  });
+}
+
+/**
  * GPS CHECK-OUT WORKFLOW:
  * 1. Verify location.
  * 2. Record check-out timestamp.
@@ -518,19 +549,7 @@ export async function checkOut(req: AuthRequest, res: Response) {
     }
 
     const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId: String(employeeId),
-        date: todayDateOnly,
-        checkInTime: { not: null },
-        checkOutTime: null,
-        ...(shopId ? { shopId: String(shopId) } : {}),
-      },
-      include: { shop: true, shift: true },
-      orderBy: { checkInTime: 'desc' },
-    });
+    const attendance = await findActiveCheckIn(String(employeeId), shopId ? String(shopId) : undefined);
 
     if (!attendance || !attendance.checkInTime) {
       return res.status(400).json({
@@ -1507,18 +1526,7 @@ export async function togglePause(req: AuthRequest, res: Response) {
     }
 
     const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId: String(employeeId),
-        date: todayDateOnly,
-        checkInTime: { not: null },
-        checkOutTime: null,
-        ...(shopId ? { shopId } : {}),
-      },
-      orderBy: { checkInTime: 'desc' },
-    });
+    const attendance = await findActiveCheckIn(String(employeeId), shopId);
 
     if (!attendance) {
       return res.status(400).json({
@@ -1643,17 +1651,7 @@ export async function supervisorPauseWithReport(req: AuthRequest, res: Response)
     }
 
     const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId: String(employeeId),
-        date: todayDateOnly,
-        checkInTime: { not: null },
-        checkOutTime: null,
-      },
-      orderBy: { checkInTime: 'desc' },
-    });
+    const attendance = await findActiveCheckIn(String(employeeId));
 
     if (!attendance) {
       return res.status(400).json({
@@ -1796,17 +1794,7 @@ export async function supervisorUnpauseAtShop(req: AuthRequest, res: Response) {
     }
 
     const now = new Date();
-    const todayDateOnly = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
-
-    const attendance = await prisma.attendance.findFirst({
-      where: {
-        employeeId: String(employeeId),
-        date: todayDateOnly,
-        checkInTime: { not: null },
-        checkOutTime: null,
-      },
-      orderBy: { checkInTime: 'desc' },
-    });
+    const attendance = await findActiveCheckIn(String(employeeId));
 
     if (!attendance) {
       return res.status(400).json({
