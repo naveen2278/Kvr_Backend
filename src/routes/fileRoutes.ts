@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   getFileManagerDashboard,
+  createFolder,
   uploadFiles,
   getAllFiles,
   getFileDetails,
@@ -17,6 +18,8 @@ import {
   getFileActivityLogs,
   getAuthorizedFiles,
   getAuthorizedRecipients,
+  getSubAllocationEligibleUsers,
+  allocateDownstream,
   getFileAttachment,
   getEmailConnections,
   connectGmailStart,
@@ -34,6 +37,7 @@ export const fileManagerRouter = Router();
 fileManagerRouter.use(authenticateToken, requireRole(['SUPER_ADMIN', 'ADMIN']));
 
 fileManagerRouter.get('/dashboard', getFileManagerDashboard);
+fileManagerRouter.post('/folders', createFolder);
 fileManagerRouter.post('/files/upload', uploadFiles);
 fileManagerRouter.get('/files', getAllFiles);
 fileManagerRouter.get('/files/:id', getFileDetails);
@@ -62,6 +66,8 @@ fileSenderRouter.use(authenticateToken, requireRole(['HR', 'MANAGER', 'SUPERVISO
 fileSenderRouter.get('/files', getAuthorizedFiles);
 fileSenderRouter.get('/files/:id/download', downloadManagedFile);
 fileSenderRouter.get('/recipients', getAuthorizedRecipients);
+fileSenderRouter.get('/sub-eligible-users', getSubAllocationEligibleUsers);
+fileSenderRouter.post('/allocate', allocateDownstream);
 fileSenderRouter.get('/attachments/:fileId', getFileAttachment);
 fileSenderRouter.post('/send-email', sendEmailWithFiles);
 fileSenderRouter.get('/sent-history', getUserSentHistory);

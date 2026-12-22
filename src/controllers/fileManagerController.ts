@@ -32,6 +32,12 @@ const ALLOWED_EXTENSIONS = new Set([
 ]);
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024; // 8 MB per file
+const ALLOWED_EMAIL_DOMAIN = '@kvrbestifms.com';
+
+function isKvrBestEmail(email: string): boolean {
+  const clean = String(email || '').trim().toLowerCase();
+  return /^[^@\s]+@kvrbestifms\.com$/.test(clean);
+}
 
 function getExtension(fileName: string): string {
   const parts = String(fileName || '').split('.');
@@ -69,32 +75,8 @@ async function logFileActivity(params: {
 }
 
 async function syncExpiredAllocations() {
-  const now = new Date();
-  const expiredRows = await prisma.fileAllocation.findMany({
-    where: {
-      allocationStatus: 'ACTIVE',
-      expiryDate: { lt: now },
-    },
-    include: { file: { select: { id: true, fileName: true } } },
-  });
-  if (expiredRows.length === 0) return;
-
-  await prisma.fileAllocation.updateMany({
-    where: { id: { in: expiredRows.map((r) => r.id) } },
-    data: { allocationStatus: 'EXPIRED' },
-  });
-
-  for (const row of expiredRows) {
-    await logFileActivity({
-      fileId: row.fileId,
-      fileName: row.file?.fileName,
-      userId: row.allocatedByAdminId,
-      userName: 'System',
-      userRole: 'SYSTEM',
-      activityType: 'EXPIRED',
-      activityDetails: `Allocation ${row.allocationCode} for ${row.allocatedToName} expired.`,
-    });
-  }
+  // Files and folders in Drive have no expiry date.
+  return;
 }
 
 async function resolveAuthorizedRecipientsForSender(actor: NonNullable<AuthRequest['user']>) {
@@ -257,6 +239,66 @@ export async function getFileManagerDashboard(req: AuthRequest, res: Response) {
   }
 }
 
+export async function createFolder(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user!;
+    const folderName = String(req.body?.folderName || '').trim();
+    const department = req.body?.department ? String(req.body.department).trim() : null;
+    const description = req.body?.description ? String(req.body.description).trim() : null;
+
+    if (!folderName) {
+      return res.status(400).json({ success: false, message: 'Folder name is required' });
+    }
+
+    const existing = await prisma.managedFile.findFirst({
+      where: {
+        isFolder: true,
+        folderName: { equals: folderName, mode: 'insensitive' },
+        fileStatus: { not: 'DELETED' },
+      },
+    });
+    if (existing) {
+      return res.status(400).json({ success: false, message: `Folder "${folderName}" already exists` });
+    }
+
+    const folderCode = genCode('DIR');
+    const storageKey = `dir_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+    const saved = await prisma.managedFile.create({
+      data: {
+        fileCode: folderCode,
+        fileName: folderName,
+        originalFileName: folderName,
+        folderName,
+        isFolder: true,
+        fileCategory: 'Folder',
+        fileType: 'FOLDER',
+        mimeType: 'application/vnd.kvr.folder',
+        fileSize: 0,
+        storageKey,
+        description,
+        department,
+        uploadedById: actor.id,
+        uploadedByName: actor.name,
+        fileStatus: 'ACTIVE',
+      },
+    });
+
+    await logFileActivity({
+      fileId: saved.id,
+      fileName: saved.fileName,
+      userId: actor.id,
+      userName: actor.name,
+      userRole: actor.role,
+      activityType: 'FOLDER_CREATED',
+      activityDetails: `Created folder "${folderName}"`,
+    });
+
+    return res.status(201).json({ success: true, message: `Folder "${folderName}" created`, folder: saved });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
 export async function uploadFiles(req: AuthRequest, res: Response) {
   try {
     const actor = req.user!;
@@ -272,6 +314,7 @@ export async function uploadFiles(req: AuthRequest, res: Response) {
     for (const item of rawFiles) {
       const originalFileName = String(item.originalFileName || item.fileName || '').trim();
       const fileName = String(item.fileName || originalFileName).trim();
+      const folderName = String(item.folderName || req.body?.folderName || 'Root').trim() || 'Root';
       const fileCategory = String(item.fileCategory || 'General').trim();
       const description = item.description ? String(item.description).trim() : null;
       const department = item.department ? String(item.department).trim() : null;
@@ -316,6 +359,8 @@ export async function uploadFiles(req: AuthRequest, res: Response) {
           fileCode,
           fileName,
           originalFileName,
+          folderName,
+          isFolder: false,
           fileCategory,
           fileType: ext,
           mimeType,
@@ -402,6 +447,8 @@ export async function getAllFiles(req: AuthRequest, res: Response) {
         fileCode: true,
         fileName: true,
         originalFileName: true,
+        folderName: true,
+        isFolder: true,
         fileCategory: true,
         fileType: true,
         mimeType: true,
@@ -460,6 +507,8 @@ export async function getFileDetails(req: AuthRequest, res: Response) {
         fileCode: true,
         fileName: true,
         originalFileName: true,
+        folderName: true,
+        isFolder: true,
         fileCategory: true,
         fileType: true,
         mimeType: true,
@@ -625,7 +674,7 @@ export async function downloadManagedFile(req: AuthRequest, res: Response) {
 export async function getAllocationEligibleUsers(req: AuthRequest, res: Response) {
   try {
     const { role, department } = req.query;
-    const targetRoles = ['HR', 'MANAGER', 'SUPERVISOR'];
+    const targetRoles = ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'];
     const users = await prisma.user.findMany({
       where: {
         status: { not: 'INACTIVE' },
@@ -688,7 +737,7 @@ export async function allocateFile(req: AuthRequest, res: Response) {
       where: {
         id: { in: cleanUserIds },
         status: { not: 'INACTIVE' },
-        role: { name: { in: ['HR', 'MANAGER', 'SUPERVISOR'] } },
+        role: { name: { in: ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'] } },
       },
       select: {
         id: true,
@@ -702,18 +751,12 @@ export async function allocateFile(req: AuthRequest, res: Response) {
     if (targetUsers.length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'No valid HR, Manager, or Supervisor users found for allocation.',
+        message: 'No valid users found for allocation.',
       });
     }
 
     const allocDate = allocationDate ? new Date(allocationDate) : new Date();
-    const expDate = expiryDate ? new Date(expiryDate) : null;
-    if (expDate && expDate.getTime() < allocDate.getTime()) {
-      return res.status(400).json({
-        success: false,
-        message: 'Expiry date cannot be earlier than allocation date.',
-      });
-    }
+    const expDate: Date | null = null; // Files & folders have no expiry date
 
     const createdAllocations: any[] = [];
     for (const u of targetUsers) {
@@ -750,8 +793,8 @@ export async function allocateFile(req: AuthRequest, res: Response) {
       await prisma.notification.create({
         data: {
           userId: u.id,
-          title: `New File Allocated · ${file.fileName}`,
-          message: `Admin allocated "${file.fileName}" to your File Sender dashboard.${expDate ? ` Valid until ${expDate.toISOString().split('T')[0]}.` : ''}`,
+          title: `New Drive Item Allocated · ${file.fileName}`,
+          message: `Admin allocated "${file.fileName}" to your Drive.`,
           type: 'FILE_ALLOCATED',
           isRead: false,
         },
@@ -823,16 +866,11 @@ export async function updateAllocation(req: AuthRequest, res: Response) {
       return res.status(404).json({ success: false, message: 'Allocation not found' });
     }
 
-    const nextExpiry = expiryDate ? new Date(expiryDate) : null;
-    const nextStatus =
-      existing.allocationStatus === 'EXPIRED' && (!nextExpiry || nextExpiry.getTime() > Date.now())
-        ? 'ACTIVE'
-        : existing.allocationStatus;
-
     const updated = await prisma.fileAllocation.update({
       where: { id },
       data: {
-        ...(expiryDate !== undefined ? { expiryDate: nextExpiry, allocationStatus: nextStatus } : {}),
+        expiryDate: null,
+        ...(existing.allocationStatus === 'EXPIRED' ? { allocationStatus: 'ACTIVE' } : {}),
         ...(remarks !== undefined ? { remarks: remarks ? String(remarks).trim() : null } : {}),
         ...(allowMultipleRecipients !== undefined ? { allowMultipleRecipients: Boolean(allowMultipleRecipients) } : {}),
       },
@@ -898,7 +936,7 @@ export async function reassignAllocation(req: AuthRequest, res: Response) {
         allocatedByAdminId: actor.id,
         allocatedByName: actor.name,
         allocationDate: new Date(),
-        expiryDate: expiryDate ? new Date(expiryDate) : existing.expiryDate,
+        expiryDate: null,
         allocationStatus: 'ACTIVE',
         remarks: remarks ? String(remarks).trim() : existing.remarks,
       },
@@ -1037,6 +1075,8 @@ export async function getAuthorizedFiles(req: AuthRequest, res: Response) {
             fileCode: true,
             fileName: true,
             originalFileName: true,
+            folderName: true,
+            isFolder: true,
             fileCategory: true,
             fileType: true,
             mimeType: true,
@@ -1050,13 +1090,70 @@ export async function getAuthorizedFiles(req: AuthRequest, res: Response) {
       orderBy: { allocationDate: 'desc' },
     });
 
-    const filtered = allocations.filter((a) => {
+    // Expand allocated folders so files inside an allocated folder are also accessible
+    const allocatedFolders = allocations
+      .filter((a) => a.allocationStatus === 'ACTIVE' && a.file.isFolder)
+      .map((a) => a.file.folderName);
+
+    const directFileIds = new Set(allocations.map((a) => a.fileId));
+    const expanded: any[] = [...allocations];
+
+    if (allocatedFolders.length > 0) {
+      const folderFiles = await prisma.managedFile.findMany({
+        where: {
+          isFolder: false,
+          fileStatus: 'ACTIVE',
+          folderName: { in: Array.from(new Set(allocatedFolders)) },
+        },
+        select: {
+          id: true,
+          fileCode: true,
+          fileName: true,
+          originalFileName: true,
+          folderName: true,
+          isFolder: true,
+          fileCategory: true,
+          fileType: true,
+          mimeType: true,
+          fileSize: true,
+          description: true,
+          department: true,
+          uploadedAt: true,
+        },
+      });
+
+      for (const ff of folderFiles) {
+        if (directFileIds.has(ff.id)) continue;
+        const parentAlloc = allocations.find((a) => a.file.isFolder && a.file.folderName === ff.folderName);
+        expanded.push({
+          id: `folder-${parentAlloc?.id || 'dir'}-${ff.id}`,
+          allocationCode: parentAlloc?.allocationCode || 'FOLDER',
+          fileId: ff.id,
+          allocatedToUserId: actor.id,
+          allocatedToName: actor.name,
+          allocatedRole: actor.role,
+          department: parentAlloc?.department || ff.department || null,
+          allocatedByAdminId: parentAlloc?.allocatedByAdminId || actor.id,
+          allocatedByName: parentAlloc?.allocatedByName || 'Drive',
+          allocationDate: parentAlloc?.allocationDate || ff.uploadedAt,
+          expiryDate: null,
+          allocationStatus: 'ACTIVE',
+          allowMultipleRecipients: parentAlloc?.allowMultipleRecipients ?? true,
+          remarks: `Inside folder "${ff.folderName}"`,
+          viaFolder: ff.folderName,
+          file: ff,
+        });
+      }
+    }
+
+    const filtered = expanded.filter((a) => {
       if (category && category !== 'ALL' && a.file.fileCategory !== String(category)) return false;
       if (search) {
         const q = String(search).toLowerCase();
         return (
           a.file.fileName.toLowerCase().includes(q) ||
           a.file.fileCode.toLowerCase().includes(q) ||
+          a.file.folderName.toLowerCase().includes(q) ||
           a.file.fileCategory.toLowerCase().includes(q)
         );
       }
@@ -1064,6 +1161,193 @@ export async function getAuthorizedFiles(req: AuthRequest, res: Response) {
     });
 
     return res.json({ success: true, count: filtered.length, allocations: filtered });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function getSubAllocationEligibleUsers(req: AuthRequest, res: Response) {
+  try {
+    const actorRole = req.user!.role.toUpperCase();
+    let targetRole: string | null = null;
+    if (actorRole === 'HR') targetRole = 'MANAGER';
+    else if (actorRole === 'MANAGER') targetRole = 'SUPERVISOR';
+
+    if (!targetRole) {
+      return res.json({ success: true, targetRole: null, users: [] });
+    }
+
+    const users = await prisma.user.findMany({
+      where: {
+        status: { not: 'INACTIVE' },
+        role: { name: targetRole },
+      },
+      select: {
+        id: true,
+        name: true,
+        email: true,
+        username: true,
+        role: { select: { name: true, displayName: true } },
+        employee: { select: { department: true } },
+        supervisor: { select: { department: true } },
+      },
+      orderBy: { name: 'asc' },
+    });
+
+    const mapped = users.map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      username: u.username,
+      role: u.role?.name || targetRole,
+      roleDisplay: u.role?.displayName || targetRole,
+      department: u.employee?.department || u.supervisor?.department || 'Operations',
+    }));
+
+    return res.json({ success: true, targetRole, users: mapped });
+  } catch (error: any) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+}
+
+export async function allocateDownstream(req: AuthRequest, res: Response) {
+  try {
+    const actor = req.user!;
+    const actorRole = actor.role.toUpperCase();
+    const allowedTargetRole =
+      actorRole === 'HR' ? 'MANAGER' : actorRole === 'MANAGER' ? 'SUPERVISOR' : null;
+
+    if (!allowedTargetRole) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only HR (to Manager) and Manager (to Supervisor) can forward Drive items.',
+      });
+    }
+
+    const { fileId, userIds, remarks } = req.body;
+    if (!fileId || !Array.isArray(userIds) || userIds.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Select a file/folder and at least one target user.',
+      });
+    }
+
+    const file = await prisma.managedFile.findUnique({
+      where: { id: String(fileId) },
+      select: { id: true, fileName: true, folderName: true, isFolder: true, fileStatus: true },
+    });
+    if (!file || file.fileStatus !== 'ACTIVE') {
+      return res.status(404).json({ success: false, message: 'Selected file or folder not found' });
+    }
+
+    // Verify actor has active access to this file (directly or via allocated folder)
+    const directAccess = await prisma.fileAllocation.findFirst({
+      where: {
+        fileId: file.id,
+        allocatedToUserId: actor.id,
+        allocationStatus: 'ACTIVE',
+      },
+    });
+    const folderAccess = !directAccess
+      ? await prisma.fileAllocation.findFirst({
+          where: {
+            allocatedToUserId: actor.id,
+            allocationStatus: 'ACTIVE',
+            file: { isFolder: true, folderName: file.folderName, fileStatus: 'ACTIVE' },
+          },
+        })
+      : null;
+
+    if (!directAccess && !folderAccess) {
+      return res.status(403).json({
+        success: false,
+        message: 'You can only share files or folders that are allocated to you.',
+      });
+    }
+
+    const cleanUserIds = Array.from(new Set(userIds.map((u: any) => String(u)).filter(Boolean)));
+    const targetUsers = await prisma.user.findMany({
+      where: {
+        id: { in: cleanUserIds },
+        status: { not: 'INACTIVE' },
+        role: { name: allowedTargetRole },
+      },
+      select: {
+        id: true,
+        name: true,
+        role: { select: { name: true } },
+        employee: { select: { department: true } },
+        supervisor: { select: { department: true } },
+      },
+    });
+
+    if (targetUsers.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `No valid ${allowedTargetRole} users found for allocation.`,
+      });
+    }
+
+    const createdAllocations: any[] = [];
+    for (const u of targetUsers) {
+      const existing = await prisma.fileAllocation.findFirst({
+        where: {
+          fileId: file.id,
+          allocatedToUserId: u.id,
+          allocationStatus: 'ACTIVE',
+        },
+      });
+      if (existing) {
+        createdAllocations.push(existing);
+        continue;
+      }
+
+      const dept = u.employee?.department || u.supervisor?.department || 'Operations';
+      const alloc = await prisma.fileAllocation.create({
+        data: {
+          allocationCode: genCode('ALC'),
+          fileId: file.id,
+          allocatedToUserId: u.id,
+          allocatedToName: u.name,
+          allocatedRole: u.role.name,
+          department: dept,
+          allocatedByAdminId: actor.id,
+          allocatedByName: actor.name,
+          allocationDate: new Date(),
+          expiryDate: null,
+          allocationStatus: 'ACTIVE',
+          allowMultipleRecipients: true,
+          remarks: remarks ? String(remarks).trim() : `Shared by ${actor.name} (${actorRole})`,
+        },
+      });
+      createdAllocations.push(alloc);
+
+      await logFileActivity({
+        fileId: file.id,
+        fileName: file.fileName,
+        userId: actor.id,
+        userName: actor.name,
+        userRole: actor.role,
+        activityType: 'ALLOCATED',
+        activityDetails: `${actor.name} (${actorRole}) allocated ${file.fileName} to ${u.name} (${u.role.name})`,
+      });
+
+      await prisma.notification.create({
+        data: {
+          userId: u.id,
+          title: `Drive Item Shared · ${file.fileName}`,
+          message: `${actor.name} (${actorRole}) shared "${file.fileName}" with you in Drive.`,
+          type: 'FILE_ALLOCATED',
+          isRead: false,
+        },
+      });
+    }
+
+    return res.status(201).json({
+      success: true,
+      message: `Shared "${file.fileName}" with ${createdAllocations.length} ${allowedTargetRole.toLowerCase()}(s).`,
+      allocations: createdAllocations,
+    });
   } catch (error: any) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -1366,7 +1650,7 @@ export async function sendEmailWithFiles(req: AuthRequest, res: Response) {
     const actor = req.user!;
     await syncExpiredAllocations();
 
-    const { provider, recipientUserIds, ccEmails, bccEmails, subject, message, fileIds } = req.body;
+    const { provider, recipientUserIds, recipientEmails, ccEmails, bccEmails, subject, message, fileIds } = req.body;
     const emailProvider = String(provider || '').toUpperCase();
     if (emailProvider !== 'GMAIL' && emailProvider !== 'OUTLOOK') {
       return res.status(400).json({ success: false, message: 'Select Gmail or Outlook as email provider.' });
@@ -1377,41 +1661,109 @@ export async function sendEmailWithFiles(req: AuthRequest, res: Response) {
     if (!Array.isArray(fileIds) || fileIds.length === 0) {
       return res.status(400).json({ success: false, message: 'Select at least one authorized file to attach.' });
     }
-    if (!Array.isArray(recipientUserIds) || recipientUserIds.length === 0) {
-      return res.status(400).json({ success: false, message: 'Select at least one authorized recipient.' });
+
+    const cleanRecipientIds = Array.isArray(recipientUserIds)
+      ? recipientUserIds.map((id: any) => String(id).trim()).filter(Boolean)
+      : [];
+    const customRecipientEmails = Array.isArray(recipientEmails)
+      ? recipientEmails.map((s: any) => String(s).trim()).filter(Boolean)
+      : typeof recipientEmails === 'string'
+      ? recipientEmails.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    if (cleanRecipientIds.length === 0 && customRecipientEmails.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Select or enter at least one ${ALLOWED_EMAIL_DOMAIN} recipient.`,
+      });
     }
 
     // 1. Validate authorized recipients on the backend
     const authorizedRecipients = await resolveAuthorizedRecipientsForSender(actor);
     const authRecMap = new Map(authorizedRecipients.map((r) => [r.id, r]));
-    const selectedRecipients = recipientUserIds.map((id: any) => authRecMap.get(String(id))).filter(Boolean) as typeof authorizedRecipients;
-    if (selectedRecipients.length !== recipientUserIds.length) {
+    const selectedRecipients = cleanRecipientIds.map((id: string) => authRecMap.get(id)).filter(Boolean) as typeof authorizedRecipients;
+    if (selectedRecipients.length !== cleanRecipientIds.length) {
       return res.status(403).json({
         success: false,
         message: 'One or more selected recipients are outside your permitted role hierarchy.',
       });
     }
 
-    // 2. Validate active file allocations on the backend
+    const ccList = Array.isArray(ccEmails)
+      ? ccEmails.map((s: any) => String(s).trim()).filter(Boolean)
+      : typeof ccEmails === 'string'
+      ? ccEmails.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+    const bccList = Array.isArray(bccEmails)
+      ? bccEmails.map((s: any) => String(s).trim()).filter(Boolean)
+      : typeof bccEmails === 'string'
+      ? bccEmails.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    const toEmails = Array.from(
+      new Set([
+        ...selectedRecipients.map((r) => r.email).filter(Boolean),
+        ...customRecipientEmails,
+      ])
+    );
+
+    const invalidEmails = [...toEmails, ...ccList, ...bccList].filter((e) => !isKvrBestEmail(e));
+    if (invalidEmails.length > 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Mail can only be sent to ${ALLOWED_EMAIL_DOMAIN} addresses. Invalid: ${invalidEmails.join(', ')}`,
+      });
+    }
+
+    // 2. Validate active file allocations (direct or via an allocated folder)
     const cleanFileIds = Array.from(new Set(fileIds.map((f: any) => String(f)).filter(Boolean)));
-    const activeAllocs = await prisma.fileAllocation.findMany({
+    const directAllocs = await prisma.fileAllocation.findMany({
       where: {
         allocatedToUserId: actor.id,
         fileId: { in: cleanFileIds },
         allocationStatus: 'ACTIVE',
-        file: { fileStatus: 'ACTIVE' },
+        file: { fileStatus: 'ACTIVE', isFolder: false },
       },
       include: { file: true },
     });
 
+    const folderAllocs = await prisma.fileAllocation.findMany({
+      where: {
+        allocatedToUserId: actor.id,
+        allocationStatus: 'ACTIVE',
+        file: { isFolder: true, fileStatus: 'ACTIVE' },
+      },
+      include: { file: { select: { folderName: true } } },
+    });
+    const allowedFolders = folderAllocs.map((fa) => fa.file.folderName);
+    const directIdsSet = new Set(directAllocs.map((a) => a.fileId));
+    const remainingIds = cleanFileIds.filter((id) => !directIdsSet.has(id));
+
+    const folderInheritedFiles =
+      remainingIds.length > 0 && allowedFolders.length > 0
+        ? await prisma.managedFile.findMany({
+            where: {
+              id: { in: remainingIds },
+              isFolder: false,
+              fileStatus: 'ACTIVE',
+              folderName: { in: allowedFolders },
+            },
+          })
+        : [];
+
+    const activeAllocs: Array<{ allowMultipleRecipients: boolean; file: any }> = [
+      ...directAllocs,
+      ...folderInheritedFiles.map((f) => ({ allowMultipleRecipients: true, file: f })),
+    ];
+
     if (activeAllocs.length !== cleanFileIds.length) {
       return res.status(403).json({
         success: false,
-        message: 'One or more selected files are expired, revoked, or not allocated to you.',
+        message: 'One or more selected files are revoked or not allocated to you.',
       });
     }
 
-    if (selectedRecipients.length > 1 && activeAllocs.some((a) => !a.allowMultipleRecipients)) {
+    if (toEmails.length > 1 && activeAllocs.some((a) => !a.allowMultipleRecipients)) {
       return res.status(403).json({
         success: false,
         message: 'One or more selected files only allow sending to a single recipient.',
@@ -1457,18 +1809,6 @@ export async function sendEmailWithFiles(req: AuthRequest, res: Response) {
         });
       }
     }
-
-    const toEmails = selectedRecipients.map((r) => r.email).filter(Boolean);
-    const ccList = Array.isArray(ccEmails)
-      ? ccEmails.map((s: any) => String(s).trim()).filter(Boolean)
-      : typeof ccEmails === 'string'
-      ? ccEmails.split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
-    const bccList = Array.isArray(bccEmails)
-      ? bccEmails.map((s: any) => String(s).trim()).filter(Boolean)
-      : typeof bccEmails === 'string'
-      ? bccEmails.split(',').map((s) => s.trim()).filter(Boolean)
-      : [];
 
     const attachments = activeAllocs.map((a) => ({
       fileName: a.file.originalFileName,

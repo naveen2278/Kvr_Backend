@@ -562,6 +562,8 @@ model ManagedFile {
   fileCode         String   @unique
   fileName         String
   originalFileName String
+  folderName       String   @default("Root")
+  isFolder         Boolean  @default(false)
   fileCategory     String   @default("General")
   fileType         String   // PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, JPG, JPEG, PNG, ZIP
   mimeType         String
