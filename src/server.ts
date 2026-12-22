@@ -21,6 +21,7 @@ import auditLogRoutes from './routes/auditLogRoutes';
 import settingsRoutes from './routes/settingsRoutes';
 import roleManagementRoutes from './routes/roleManagementRoutes';
 import supervisorRoutes from './routes/supervisorRoutes';
+import { fileManagerRouter, fileSenderRouter } from './routes/fileRoutes';
 
 dotenv.config();
 
@@ -36,8 +37,8 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '20mb' }));
+app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 
 // Lightweight zero-dependency GZIP compression for JSON/text responses >= 1KB
 app.use((req: Request, res: Response, next: NextFunction) => {
@@ -118,6 +119,8 @@ app.use('/api/audit-logs', auditLogRoutes);
 app.use('/api/settings', settingsRoutes);
 app.use('/api/role-management', roleManagementRoutes);
 app.use('/api/supervisors', supervisorRoutes);
+app.use('/api/file-manager', fileManagerRouter);
+app.use('/api/file-sender', fileSenderRouter);
 
 // Centralized Error Handling Middleware
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {

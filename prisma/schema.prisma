@@ -555,3 +555,130 @@ model SystemSetting {
   description String?
   updatedAt   DateTime @updatedAt
 }
+
+// --- HRMS FILE MANAGER & FILE SENDER ---
+model ManagedFile {
+  id               String   @id @default(auto()) @map("_id") @db.ObjectId
+  fileCode         String   @unique
+  fileName         String
+  originalFileName String
+  fileCategory     String   @default("General")
+  fileType         String   // PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX, TXT, CSV, JPG, JPEG, PNG, ZIP
+  mimeType         String
+  fileSize         Int
+  storageKey       String   @unique
+  fileData         String?  // Base64 payload for secure DB-backed retrieval across stateless hosts
+  sha256Hash       String?
+  description      String?
+  department       String?
+  uploadedById     String   @db.ObjectId
+  uploadedByName   String
+  uploadedAt       DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  fileStatus       String   @default("ACTIVE") // ACTIVE, ARCHIVED, DELETED
+
+  allocations      FileAllocation[]
+  emailAttachments EmailAttachment[]
+  activityLogs     FileActivityLog[]
+
+  @@index([fileStatus, uploadedAt])
+  @@index([fileCategory, fileType])
+}
+
+model FileAllocation {
+  id                 String    @id @default(auto()) @map("_id") @db.ObjectId
+  allocationCode     String    @unique
+  fileId             String    @db.ObjectId
+  allocatedToUserId  String    @db.ObjectId
+  allocatedToName    String
+  allocatedRole      String    // HR, MANAGER, SUPERVISOR
+  department         String?
+  allocatedByAdminId String    @db.ObjectId
+  allocatedByName    String
+  allocationDate     DateTime  @default(now())
+  expiryDate         DateTime?
+  allocationStatus   String    @default("ACTIVE") // ACTIVE, EXPIRED, REVOKED
+  allowMultipleRecipients Boolean @default(true)
+  remarks            String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  file               ManagedFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([allocatedToUserId, allocationStatus])
+  @@index([fileId, allocationStatus])
+}
+
+model EmailSendingHistory {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  sendingCode       String   @unique
+  senderUserId      String   @db.ObjectId
+  senderName        String
+  senderRole        String
+  senderDepartment  String?
+  recipientUserId   String?  @db.ObjectId
+  recipientName     String?
+  recipientEmail    String
+  ccEmails          String?
+  bccEmails         String?
+  emailProvider     String   // GMAIL, OUTLOOK
+  subject           String
+  message           String
+  sentAt            DateTime @default(now())
+  sendingStatus     String   @default("PENDING") // SENT, FAILED, PENDING
+  providerMessageId String?
+  errorDetails      String?
+
+  attachments       EmailAttachment[]
+
+  @@index([senderUserId, sentAt])
+  @@index([emailProvider, sendingStatus])
+}
+
+model EmailAttachment {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  sendingId String   @db.ObjectId
+  fileId    String   @db.ObjectId
+  fileName  String
+  fileSize  Int
+  createdAt DateTime @default(now())
+
+  sending   EmailSendingHistory @relation(fields: [sendingId], references: [id], onDelete: Cascade)
+  file      ManagedFile         @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([sendingId])
+  @@index([fileId])
+}
+
+model EmailAccountConnection {
+  id                    String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId                String    @db.ObjectId
+  emailProvider         String    // GMAIL, OUTLOOK
+  providerEmail         String
+  encryptedAccessToken  String
+  encryptedRefreshToken String?
+  connectionStatus      String    @default("CONNECTED") // CONNECTED, DISCONNECTED, EXPIRED
+  tokenExpiry           DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@unique([userId, emailProvider])
+}
+
+model FileActivityLog {
+  id                String   @id @default(auto()) @map("_id") @db.ObjectId
+  fileId            String?  @db.ObjectId
+  fileName          String?
+  userId            String   @db.ObjectId
+  userName          String
+  userRole          String
+  activityType      String   // UPLOADED, EDITED, DELETED, ALLOCATED, REASSIGNED, ACCESSED, DOWNLOADED, SENT, SEND_FAILED, EXPIRED, REVOKED, OAUTH_CONNECTED, OAUTH_DISCONNECTED
+  activityDetails   String?
+  activityTimestamp DateTime @default(now())
+
+  file              ManagedFile? @relation(fields: [fileId], references: [id], onDelete: SetNull)
+
+  @@index([activityTimestamp])
+  @@index([fileId, activityTimestamp])
+  @@index([userId, activityTimestamp])
+}
