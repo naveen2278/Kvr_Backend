@@ -788,9 +788,9 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       return res.status(401).json({ success: false, message: 'Unauthorized' });
     }
 
-    const { title, message, target, groupType, shopId, userIds, type } = req.body;
-    if (!title || !String(title).trim() || !message || !String(message).trim()) {
-      return res.status(400).json({ success: false, message: 'Title and message are required' });
+    const { title, message, target, groupType, shopId, userIds, type, attachment } = req.body;
+    if (!title || !String(title).trim() || (!message?.toString().trim() && !attachment)) {
+      return res.status(400).json({ success: false, message: 'Title and message or file attachment are required' });
     }
 
     const scope = await resolveAuthorizedMessagingScope(senderId, senderRole);
@@ -888,6 +888,16 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       });
     }
 
+    const safeAttachment =
+      attachment && typeof attachment === 'object' && attachment.fileName && attachment.fileData
+        ? {
+            fileName: String(attachment.fileName).slice(0, 120),
+            fileMime: String(attachment.fileMime || 'application/octet-stream').slice(0, 80),
+            fileData: String(attachment.fileData),
+            fileSize: Number(attachment.fileSize || 0),
+          }
+        : null;
+
     const notifType = type || 'ANNOUNCEMENT';
     const sender = await prisma.user.findUnique({
       where: { id: senderId },
@@ -899,14 +909,17 @@ export async function sendNotification(req: AuthRequest, res: Response) {
       senderRole,
       target: normalizedTarget,
       groupType: normalizedGroup || null,
+      ...(safeAttachment ? { attachment: safeAttachment } : {}),
     });
+
+    const msgBody = String(message || '').trim() || (safeAttachment ? `Sent file: ${safeAttachment.fileName}` : '');
 
     // Single bulk insert instead of N sequential creates
     await prisma.notification.createMany({
       data: uniqueIds.map((uId) => ({
         userId: uId,
         title: String(title).trim(),
-        message: String(message).trim(),
+        message: msgBody,
         type: notifType,
         isRead: false,
         dataJson,
