@@ -674,12 +674,14 @@ export async function downloadManagedFile(req: AuthRequest, res: Response) {
 export async function getAllocationEligibleUsers(req: AuthRequest, res: Response) {
   try {
     const { role, department } = req.query;
-    const targetRoles = ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'];
+    const targetRoles = ['HR', 'MANAGER', 'SUPERVISOR'];
+    const requestedRole = role && role !== 'ALL' ? String(role).toUpperCase() : null;
+    const roleFilter = requestedRole && targetRoles.includes(requestedRole) ? requestedRole : { in: targetRoles };
     const users = await prisma.user.findMany({
       where: {
         status: { not: 'INACTIVE' },
         role: {
-          name: role && role !== 'ALL' ? String(role).toUpperCase() : { in: targetRoles },
+          name: roleFilter,
         },
       },
       select: {
@@ -737,7 +739,7 @@ export async function allocateFile(req: AuthRequest, res: Response) {
       where: {
         id: { in: cleanUserIds },
         status: { not: 'INACTIVE' },
-        role: { name: { in: ['HR', 'MANAGER', 'SUPERVISOR', 'EMPLOYEE'] } },
+        role: { name: { in: ['HR', 'MANAGER', 'SUPERVISOR'] } },
       },
       select: {
         id: true,
