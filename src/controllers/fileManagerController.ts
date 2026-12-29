@@ -535,12 +535,14 @@ export async function updateFile(req: AuthRequest, res: Response) {
   try {
     const actor = req.user!;
     const id = String(req.params.id);
-    const { fileName, fileCategory, description, department, fileStatus } = req.body;
+    const { fileName, fileCategory, description, department, fileStatus, folderName } = req.body;
 
     const existing = await prisma.managedFile.findUnique({ where: { id } });
     if (!existing || existing.fileStatus === 'DELETED') {
       return res.status(404).json({ success: false, message: 'File not found' });
     }
+
+    const cleanFolder = folderName !== undefined ? (String(folderName).trim() || 'Root') : undefined;
 
     const updated = await prisma.managedFile.update({
       where: { id },
@@ -550,11 +552,13 @@ export async function updateFile(req: AuthRequest, res: Response) {
         ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
         ...(department !== undefined ? { department: department ? String(department).trim() : null } : {}),
         ...(fileStatus !== undefined ? { fileStatus: String(fileStatus) } : {}),
+        ...(cleanFolder !== undefined ? { folderName: cleanFolder } : {}),
       },
       select: {
         id: true,
         fileCode: true,
         fileName: true,
+        folderName: true,
         fileCategory: true,
         fileType: true,
         fileSize: true,
@@ -564,6 +568,7 @@ export async function updateFile(req: AuthRequest, res: Response) {
       },
     });
 
+    const movedFolder = cleanFolder !== undefined && cleanFolder !== existing.folderName;
     await logFileActivity({
       fileId: updated.id,
       fileName: updated.fileName,
@@ -571,7 +576,9 @@ export async function updateFile(req: AuthRequest, res: Response) {
       userName: actor.name,
       userRole: actor.role,
       activityType: 'EDITED',
-      activityDetails: `Updated metadata for ${updated.fileName}`,
+      activityDetails: movedFolder
+        ? `Moved ${updated.fileName} to ${cleanFolder === 'Root' ? 'My Drive' : cleanFolder}`
+        : `Updated metadata for ${updated.fileName}`,
     });
 
     return res.json({ success: true, message: 'File updated successfully', file: updated });
