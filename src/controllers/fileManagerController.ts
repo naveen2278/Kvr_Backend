@@ -542,6 +542,71 @@ export async function updateFile(req: AuthRequest, res: Response) {
       return res.status(404).json({ success: false, message: 'File not found' });
     }
 
+    // If renaming a folder, also update folderName on the folder itself and all files inside it
+    if (existing.isFolder && fileName !== undefined) {
+      const nextFolderName = String(fileName).trim();
+      if (!nextFolderName) {
+        return res.status(400).json({ success: false, message: 'Folder name is required' });
+      }
+      if (nextFolderName.toLowerCase() !== (existing.folderName || existing.fileName).toLowerCase()) {
+        const dup = await prisma.managedFile.findFirst({
+          where: {
+            id: { not: id },
+            isFolder: true,
+            folderName: { equals: nextFolderName, mode: 'insensitive' },
+            fileStatus: { not: 'DELETED' },
+          },
+          select: { id: true },
+        });
+        if (dup) {
+          return res.status(400).json({ success: false, message: `Folder "${nextFolderName}" already exists` });
+        }
+      }
+      const oldFolderName = existing.folderName || existing.fileName;
+      const updatedFolder = await prisma.managedFile.update({
+        where: { id },
+        data: {
+          fileName: nextFolderName,
+          originalFileName: nextFolderName,
+          folderName: nextFolderName,
+          ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
+          ...(department !== undefined ? { department: department ? String(department).trim() : null } : {}),
+        },
+        select: {
+          id: true,
+          fileCode: true,
+          fileName: true,
+          folderName: true,
+          fileCategory: true,
+          fileType: true,
+          fileSize: true,
+          description: true,
+          department: true,
+          fileStatus: true,
+        },
+      });
+      if (oldFolderName && oldFolderName !== nextFolderName) {
+        await prisma.managedFile.updateMany({
+          where: {
+            isFolder: false,
+            folderName: oldFolderName,
+            fileStatus: { not: 'DELETED' },
+          },
+          data: { folderName: nextFolderName },
+        });
+      }
+      await logFileActivity({
+        fileId: updatedFolder.id,
+        fileName: updatedFolder.fileName,
+        userId: actor.id,
+        userName: actor.name,
+        userRole: actor.role,
+        activityType: 'EDITED',
+        activityDetails: `Renamed folder "${oldFolderName}" to "${nextFolderName}"`,
+      });
+      return res.json({ success: true, message: `Folder renamed to "${nextFolderName}"`, file: updatedFolder });
+    }
+
     const cleanFolder = folderName !== undefined ? (String(folderName).trim() || 'Root') : undefined;
 
     const updated = await prisma.managedFile.update({
