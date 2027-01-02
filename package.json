@@ -18,6 +18,7 @@
     "hr:ids": "tsx src/prisma/hr-ids.ts"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1200.0",
     "@prisma/client": "^5.22.0",
     "@types/bcryptjs": "^2.4.6",
     "@types/cors": "^2.8.17",

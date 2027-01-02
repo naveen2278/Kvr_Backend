@@ -569,7 +569,6 @@ model ManagedFile {
   mimeType         String
   fileSize         Int
   storageKey       String   @unique
-  fileData         String?  // Base64 payload for secure DB-backed retrieval across stateless hosts
   sha256Hash       String?
   description      String?
   department       String?

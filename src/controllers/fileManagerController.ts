@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import prisma from '../config/db';
 import { AuthRequest } from '../middleware/auth';
 import { decryptToken, encryptToken, signOAuthState, verifyOAuthState } from '../utils/tokenCrypto';
+import { uploadBufferToS3, getBufferFromS3, deleteFromS3 } from '../utils/s3';
 import {
   buildGmailAuthUrl,
   buildOutlookAuthUrl,
@@ -354,6 +355,8 @@ export async function uploadFiles(req: AuthRequest, res: Response) {
       const fileCode = genCode('FILE');
       const storageKey = `fm_${Date.now()}_${crypto.randomBytes(6).toString('hex')}.${ext.toLowerCase()}`;
 
+      await uploadBufferToS3(storageKey, buf, mimeType);
+
       const saved = await prisma.managedFile.create({
         data: {
           fileCode,
@@ -366,7 +369,6 @@ export async function uploadFiles(req: AuthRequest, res: Response) {
           mimeType,
           fileSize: buf.length,
           storageKey,
-          fileData: cleanBase64,
           sha256Hash,
           description,
           department,
@@ -673,9 +675,15 @@ export async function deleteFile(req: AuthRequest, res: Response) {
       });
     }
 
+    if (!file.isFolder && file.storageKey) {
+      await deleteFromS3(file.storageKey).catch((err) =>
+        console.error('S3 delete warning:', err?.message || err)
+      );
+    }
+
     await prisma.managedFile.update({
       where: { id },
-      data: { fileStatus: 'DELETED', fileData: null },
+      data: { fileStatus: 'DELETED' },
     });
 
     await logFileActivity({
@@ -701,7 +709,7 @@ export async function downloadManagedFile(req: AuthRequest, res: Response) {
     await syncExpiredAllocations();
 
     const file = await prisma.managedFile.findUnique({ where: { id } });
-    if (!file || file.fileStatus === 'DELETED' || !file.fileData) {
+    if (!file || file.fileStatus === 'DELETED' || file.isFolder || !file.storageKey) {
       return res.status(404).json({ success: false, message: 'File not found' });
     }
 
@@ -722,6 +730,8 @@ export async function downloadManagedFile(req: AuthRequest, res: Response) {
       }
     }
 
+    const buf = await getBufferFromS3(file.storageKey);
+
     await logFileActivity({
       fileId: file.id,
       fileName: file.fileName,
@@ -732,7 +742,6 @@ export async function downloadManagedFile(req: AuthRequest, res: Response) {
       activityDetails: `${actor.name} (${actor.role}) downloaded ${file.fileName}`,
     });
 
-    const buf = Buffer.from(file.fileData, 'base64');
     res.setHeader('Content-Type', file.mimeType || 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.originalFileName)}"`);
     return res.send(buf);
@@ -1884,11 +1893,20 @@ export async function sendEmailWithFiles(req: AuthRequest, res: Response) {
       }
     }
 
-    const attachments = activeAllocs.map((a) => ({
-      fileName: a.file.originalFileName,
-      mimeType: a.file.mimeType,
-      base64Data: a.file.fileData || '',
-    }));
+    const attachments = await Promise.all(
+      activeAllocs.map(async (a) => {
+        let base64Data = '';
+        if (!a.file.isFolder && a.file.storageKey) {
+          const buf = await getBufferFromS3(a.file.storageKey);
+          base64Data = buf.toString('base64');
+        }
+        return {
+          fileName: a.file.originalFileName,
+          mimeType: a.file.mimeType,
+          base64Data,
+        };
+      })
+    );
 
     const sendingCode = genCode('SND');
     let sendingStatus: 'SENT' | 'FAILED' = 'SENT';
