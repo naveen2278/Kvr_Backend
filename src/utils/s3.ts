@@ -7,36 +7,44 @@ import {
 } from '@aws-sdk/client-s3';
 import { Readable } from 'stream';
 
-const AWS_REGION = (process.env.AWS_REGION || 'ap-south-1').trim();
-const AWS_BUCKET_NAME = (process.env.AWS_BUCKET_NAME || process.env.AWS_S3_BUCKET || '').trim();
-const AWS_ACCESS_KEY_ID = (process.env.AWS_ACCESS_KEY_ID || '').trim();
-const AWS_SECRET_ACCESS_KEY = (process.env.AWS_SECRET_ACCESS_KEY || '').trim();
-
 let s3Client: S3Client | null = null;
+let cachedConfigKey = '';
+
+function readS3Config() {
+  const region = (process.env.AWS_REGION || 'ap-south-1').trim();
+  const bucket = (process.env.AWS_BUCKET_NAME || process.env.AWS_S3_BUCKET || '').trim();
+  const accessKeyId = (process.env.AWS_ACCESS_KEY_ID || '').trim();
+  const secretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY || '').trim();
+  return { region, bucket, accessKeyId, secretAccessKey };
+}
 
 function getS3Client(): S3Client {
-  if (!AWS_BUCKET_NAME || !AWS_ACCESS_KEY_ID || !AWS_SECRET_ACCESS_KEY) {
+  const { region, bucket, accessKeyId, secretAccessKey } = readS3Config();
+  if (!bucket || !accessKeyId || !secretAccessKey) {
     throw new Error(
       'AWS S3 is not configured. Set AWS_REGION, AWS_BUCKET_NAME, AWS_ACCESS_KEY_ID, and AWS_SECRET_ACCESS_KEY in environment variables.'
     );
   }
-  if (!s3Client) {
+  const configKey = `${region}:${bucket}:${accessKeyId}`;
+  if (!s3Client || cachedConfigKey !== configKey) {
     s3Client = new S3Client({
-      region: AWS_REGION,
+      region,
       credentials: {
-        accessKeyId: AWS_ACCESS_KEY_ID,
-        secretAccessKey: AWS_SECRET_ACCESS_KEY,
+        accessKeyId,
+        secretAccessKey,
       },
     });
+    cachedConfigKey = configKey;
   }
   return s3Client;
 }
 
 export function getS3BucketName(): string {
-  if (!AWS_BUCKET_NAME) {
+  const { bucket } = readS3Config();
+  if (!bucket) {
     throw new Error('AWS_BUCKET_NAME environment variable is missing.');
   }
-  return AWS_BUCKET_NAME;
+  return bucket;
 }
 
 /** Uploads a file buffer to the configured AWS S3 bucket. */
