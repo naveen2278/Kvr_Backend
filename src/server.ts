@@ -5,6 +5,7 @@ import zlib from 'zlib';
 import prisma from './config/db';
 import { ensureInitialAdmin } from './utils/initialAdmin';
 import { getLanAddresses, getUsbStatus, startConnectivityWatcher } from './utils/connectivity';
+import { verifyS3Connection, getS3BucketName } from './utils/s3';
 import authRoutes from './routes/authRoutes';
 import dashboardRoutes from './routes/dashboardRoutes';
 import employeeRoutes from './routes/employeeRoutes';
@@ -147,6 +148,10 @@ if (!process.env.VERCEL) app.listen(Number(PORT), '0.0.0.0', () => {
   }
   // Create the initial admin (from ADMIN_USERNAME / ADMIN_INITIAL_PASSWORD) if it does not exist yet.
   ensureInitialAdmin().catch((e) => console.error('Initial admin setup failed:', String(e?.message || e).split('\n').pop()));
+  // Log AWS S3 bucket connectivity on startup
+  verifyS3Connection()
+    .then(() => console.log(`AWS S3: connected (${getS3BucketName()})`))
+    .catch((e) => console.warn('AWS S3 warning:', String(e?.message || e)));
 });
 
 export default app;
